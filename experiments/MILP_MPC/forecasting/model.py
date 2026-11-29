@@ -37,10 +37,10 @@ def get_forecast_inputs(
 ) -> tuple[pd.Series, pd.DataFrame]:
     """Return the published price history and D+2/D+3 exogenous inputs."""
 
-    local = origin.tz_convert(LOCAL_TZ)
+    local_origin = origin.tz_convert(LOCAL_TZ)
 
-    start_day = local.date() + timedelta(days=2)
-    end_day = local.date() + timedelta(days=4)
+    start_day = local_origin.date() + timedelta(days=2)
+    end_day = local_origin.date() + timedelta(days=4)
     start = pd.Timestamp(start_day, tz=LOCAL_TZ).tz_convert("UTC")
     end = pd.Timestamp(end_day, tz=LOCAL_TZ).tz_convert("UTC")
 

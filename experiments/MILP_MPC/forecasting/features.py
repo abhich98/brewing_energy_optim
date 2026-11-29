@@ -8,6 +8,10 @@ import pandas as pd
 from . import LOCAL_TZ
 
 
+GERMANY_CODE = "DE"
+REGION_CODE = "NW"
+
+
 def get_local_origin(day: date) -> pd.Timestamp:
     """Build the assumed day-ahead publication timestamp for a local date.
 
@@ -52,6 +56,7 @@ def make_features(
     if len(published) not in (23, 24, 25):
         raise ValueError(f"Missing published day-ahead prices for {next_day}")
 
+    # These transformations ensure that there are not duplicates, say because of daylight saving time, and no missing hours
     local_published_index = pd.DatetimeIndex(published.index).tz_convert(LOCAL_TZ)
     hourly = published.groupby(local_published_index.hour).mean()
     hourly = hourly.reindex(range(24)).interpolate(limit_direction="both")
@@ -73,7 +78,7 @@ def make_features(
 
     # Derive calendar features in local time while retaining UTC target indices.
     local_targets = targets.tz_convert(LOCAL_TZ)
-    german_holidays = holidays.country_holidays("DE", subdiv="NW", years=local_targets.year)
+    german_holidays = holidays.country_holidays(GERMANY_CODE, subdiv=REGION_CODE, years=local_targets.year)
     features = pd.DataFrame(values, index=targets)
     features["hour"] = local_targets.hour
     features["day_of_week"] = local_targets.dayofweek
@@ -83,6 +88,7 @@ def make_features(
         int(day in german_holidays) for day in local_targets.date
     ]
     features["lead_hours"] = (targets - origin).total_seconds() / 3600
+
     return features
 
 
