@@ -23,6 +23,8 @@ from pyomo.environ import minimize as pyomo_minimize
 
 from pyomo.opt import SolverStatus, TerminationCondition
 
+from .base_optimizer import BaseCoolingOptimizer
+
 
 @dataclass(frozen=True)
 class CoolingConfig:
@@ -59,9 +61,9 @@ class CoolingConfig:
             raise ValueError("Tank properties, and EER must be positive.")
 
         points = self.temperature_breakpoints_K
-        if (len(points) < 2 or points[0] != self.temperature_target_K
+        if (len(points) < 2 or points[0] > self.temperature_target_K
                 or any(a >= b for a, b in zip(points, points[1:]))):
-            raise ValueError("Breakpoints must increase strictly and start at the target temperature.")
+            raise ValueError("Breakpoints must increase strictly and cover the target temperature.")
         if not self.temperature_target_K < self.temperature_initial_K <= points[-1]:
             raise ValueError("Initial temperature must be above the target and within the breakpoint range.")
         if points[0] < 273.15 or cooling_capacity_W(points[0]) < 0:
@@ -279,3 +281,20 @@ def schedule_rows(model: ConcreteModel, config: CoolingConfig) -> list[dict[str,
         start_time_s += duration_s
 
     return rows
+
+
+class DeterministicCoolingOptimizer(BaseCoolingOptimizer):
+    """Provide the deterministic model through the shared optimizer interface."""
+
+    def __init__(self, config: CoolingConfig, time_limit_s: float | None = None) -> None:
+        """Store the existing deterministic configuration and solver limit."""
+        self.config = config
+        self.time_limit_s = time_limit_s
+
+    def build(self) -> ConcreteModel:
+        """Construct the existing deterministic model."""
+        return build_model(self.config)
+
+    def solve(self, model: ConcreteModel):
+        """Solve using the existing deterministic solver policy."""
+        return solve_model(model, self.config.solver, time_limit_s=self.time_limit_s)
