@@ -6,8 +6,9 @@ import numpy as np
 import pandas as pd
 from skforecast.recursive import ForecasterRecursive
 
-from forecasting.model import get_forecast_inputs
 from . import LOCAL_TZ
+from .metrics import to_gross_EUR_per_kWh
+from forecasting.model import get_forecast_inputs
 
 
 def price_scenarios(
@@ -16,8 +17,8 @@ def price_scenarios(
     origin: pd.Timestamp,
     n_scenarios: int,
     seed: int,
-    surcharge_eur_kwh: float,
-    vat: float,
+    surcharge_EUR_per_kWh: float,
+    vat_rate: float,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Generate known and bootstrapped gross-price scenario trajectories.
 
@@ -30,8 +31,8 @@ def price_scenarios(
             data alignment and must represent 13:00 Europe/Berlin.
         n_scenarios: Positive number of equally weighted bootstrap trajectories.
         seed: Random seed used to reproduce the sampled scenarios.
-        surcharge_eur_kwh: Nonnegative fixed surcharge added to net EUR/kWh.
-        vat: Nonnegative VAT rate applied when the price subtotal is positive.
+        surcharge_EUR_per_kWh: Nonnegative fixed surcharge added to net EUR/kWh.
+        vat_rate: Nonnegative VAT rate applied when the price subtotal is positive.
 
     Returns:
         A pair of dataframes: gross EUR/kWh trajectories indexed by hourly UTC
@@ -43,10 +44,10 @@ def price_scenarios(
         not isinstance(n_scenarios, int)
         or isinstance(n_scenarios, bool)
         or n_scenarios < 1
-        or not isfinite(surcharge_eur_kwh)
-        or not isfinite(vat)
-        or surcharge_eur_kwh < 0
-        or vat < 0
+        or not isfinite(surcharge_EUR_per_kWh)
+        or not isfinite(vat_rate)
+        or surcharge_EUR_per_kWh < 0
+        or vat_rate < 0
     ):
         raise ValueError("Scenario count must be positive and price rates nonnegative")
 
@@ -63,7 +64,7 @@ def price_scenarios(
 
     # Prepend published prices so every trajectory has the same known prefix.
     start = origin.tz_convert(LOCAL_TZ).tz_convert("UTC") 
-    known = data.loc[start:exog.index[0] - pd.Timedelta(hours=1), "price_eur_mwh"]
+    known = data.loc[start:exog.index[0] - pd.Timedelta(hours=1), "price_EUR_per_MWh"]
     expected = pd.date_range(start, exog.index[0], freq="h", inclusive="left")
     if not known.index.equals(expected):
         raise ValueError("Published prices do not cover the known part of the horizon")
@@ -73,16 +74,19 @@ def price_scenarios(
         index=known.index,
         columns=price_trajectories.columns,
     )
-    net = pd.concat([known_price_trajectories, price_trajectories])
+    net_prices_EUR_per_MWh = pd.concat([known_price_trajectories, price_trajectories])
 
     # Convert net EUR/MWh to gross EUR/kWh using the configured VAT rule.
-    subtotal = net / 1000 + surcharge_eur_kwh
-    gross = subtotal.where(subtotal <= 0, subtotal * (1 + vat))
-    gross.columns = [f"scenario_{i:03d}" for i in range(n_scenarios)]
+    gross_prices_EUR_per_kWh = to_gross_EUR_per_kWh(
+        net_prices_EUR_per_MWh, surcharge_EUR_per_kWh, vat_rate
+    )
+    gross_prices_EUR_per_kWh.columns = [
+        f"scenario_{i:03d}" for i in range(n_scenarios)
+    ]
     probabilities = pd.DataFrame(
         {
-            "scenario": gross.columns,
+            "scenario": gross_prices_EUR_per_kWh.columns,
             "probability": np.full(n_scenarios, 1 / n_scenarios),
         }
     )
-    return gross, probabilities
+    return gross_prices_EUR_per_kWh, probabilities

@@ -10,11 +10,139 @@ import pandas as pd
 
 from forecasting.data import load_data
 from forecasting.features import get_local_origin
+from forecasting.metrics import mean_absolute_error_EUR_per_MWh, to_gross_EUR_per_kWh
 from forecasting.provenance import create_run
 from forecasting.provider import price_scenarios
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger(__name__)
+
+
+def _add_month_and_lead_day(evaluation: pd.DataFrame) -> pd.DataFrame:
+    """Add target-month and lead-day columns using Europe/Berlin local dates."""
+    target_times = pd.DatetimeIndex(evaluation.index).tz_convert("Europe/Berlin")
+    origins = pd.to_datetime(evaluation["origin"], utc=True).dt.tz_convert(
+        "Europe/Berlin"
+    )
+    return evaluation.assign(
+        target_month=target_times.strftime("%Y-%m"),
+        lead_day=[
+            (target.date() - origin.date()).days
+            for target, origin in zip(target_times, origins, strict=True)
+        ],
+    )
+
+
+def plot_monthly_mae(evaluation: pd.DataFrame, output_path: Path) -> None:
+    """Save monthly gross-price MAE lines for D+2 and D+3.
+
+    Args:
+        evaluation: Rows indexed by UTC target timestamps, with timezone-aware
+            origins and actual and mean gross prices in EUR/MWh.
+        output_path: Destination PNG path.
+
+    Returns:
+        None. The image groups targets by month in Europe/Berlin time.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    results = _add_month_and_lead_day(evaluation).assign(
+        absolute_error_EUR_per_MWh=(
+            evaluation["actual_gross_EUR_per_MWh"]
+            - evaluation["mean_gross_EUR_per_MWh"]
+        ).abs()
+    )
+    monthly_mae = (
+        results[results["lead_day"].isin((2, 3))]
+        .groupby(["target_month", "lead_day"])["absolute_error_EUR_per_MWh"]
+        .mean()
+        .unstack()
+        .reindex(columns=[2, 3])
+    )
+    if monthly_mae.empty:
+        raise ValueError("No D+2 or D+3 evaluation rows are available to plot")
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    for lead_day in (2, 3):
+        if lead_day in monthly_mae:
+            axis.plot(
+                monthly_mae.index,
+                monthly_mae[lead_day],
+                marker="o",
+                label=f"D+{lead_day}",
+            )
+    axis.set(
+        title="Monthly forecast MAE by lead day",
+        xlabel="Target month (Europe/Berlin)",
+        ylabel="MAE (EUR/MWh, gross)",
+    )
+    axis.grid(True, alpha=0.3)
+    axis.legend()
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
+
+
+def plot_monthly_coverage(evaluation: pd.DataFrame, output_path: Path) -> None:
+    """Save monthly empirical 80% interval coverage for D+2 and D+3.
+
+    Args:
+        evaluation: Forecast evaluation rows indexed by UTC target timestamps.
+        output_path: Destination PNG path.
+
+    Returns:
+        None. Targets are grouped by Europe/Berlin month and local lead day.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import PercentFormatter
+
+    results = _add_month_and_lead_day(evaluation).assign(
+        covered_80=(
+            evaluation["actual_gross_EUR_per_MWh"]
+            .ge(evaluation["lower_80_EUR_per_MWh"])
+            & evaluation["actual_gross_EUR_per_MWh"].le(
+                evaluation["upper_80_EUR_per_MWh"]
+            )
+        )
+    )
+    monthly_coverage = (
+        results[results["lead_day"].isin((2, 3))]
+        .groupby(["target_month", "lead_day"])["covered_80"]
+        .mean()
+        .unstack()
+        .reindex(columns=[2, 3])
+    )
+    if monthly_coverage.empty:
+        raise ValueError("No D+2 or D+3 evaluation rows are available to plot")
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    for lead_day in (2, 3):
+        if lead_day in monthly_coverage:
+            axis.plot(
+                monthly_coverage.index,
+                monthly_coverage[lead_day],
+                marker="o",
+                label=f"D+{lead_day}",
+            )
+    axis.axhline(0.8, color="black", linestyle="--", label="Nominal 80% target")
+    axis.set(
+        title="Monthly empirical 80% interval coverage by lead day",
+        xlabel="Target month (Europe/Berlin)",
+        ylabel="Empirical coverage",
+        ylim=(0, 1),
+    )
+    axis.yaxis.set_major_formatter(PercentFormatter(1))
+    axis.grid(True, alpha=0.3)
+    axis.legend()
+    figure.tight_layout()
+    figure.savefig(output_path, dpi=160)
+    plt.close(figure)
 
 
 def main() -> None:
@@ -29,11 +157,19 @@ def main() -> None:
         help="Compare uncertain hours to actual prices",
     )
     parser.add_argument(
+        "--plot",
+        action="store_true",
+        help="Save monthly D+2/D+3 MAE and coverage plots (requires --evaluate)",
+    )
+    parser.add_argument(
         "--skip-gates",
         action="store_true",
         help="Skip the clean DVC and committed-source checks",
     )
     args = parser.parse_args()
+
+    if args.plot and not args.evaluate:
+        parser.error("--plot requires --evaluate")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -73,42 +209,58 @@ def main() -> None:
         if snapshot["month"] != month or pd.Timestamp(snapshot["cutoff_utc"]) > origin:
             raise ValueError(f"Snapshot is not valid at {origin}")
 
-        gross, probabilities = price_scenarios(
+        gross_prices_EUR_per_kWh, probabilities = price_scenarios(
             snapshot["forecaster"],
             data,
             origin,
             config["scenarios"],
             config["seed"] + day.date().toordinal(),
-            config["surcharge_eur_kwh"],
-            config["vat"],
+            config["surcharge_EUR_per_kWh"],
+            config["vat_rate"],
         )
         target_day = day.date() + pd.Timedelta(days=2)
         uncertain = (
-            pd.DatetimeIndex(gross.index)
+            pd.DatetimeIndex(gross_prices_EUR_per_kWh.index)
             .tz_convert("Europe/Berlin")
             .date
             >= target_day
         )
-        gross.insert(0, "is_known", ~uncertain)
-        gross.insert(0, "origin", origin.isoformat())
-        forecasts.append(gross)
+        gross_prices_EUR_per_kWh.insert(0, "is_known", ~uncertain)
+        gross_prices_EUR_per_kWh.insert(0, "origin", origin.isoformat())
+        forecasts.append(gross_prices_EUR_per_kWh)
 
         # Compare uncertain forecast hours with realized prices when requested.
         if args.evaluate:
-            prices = data["price_eur_mwh"].reindex(gross.index[uncertain])
-            if prices.isna().any():
+            prices_net_EUR_per_MWh = data["price_EUR_per_MWh"].reindex(
+                gross_prices_EUR_per_kWh.index[uncertain]
+            )
+            if prices_net_EUR_per_MWh.isna().any():
                 raise ValueError(f"Missing realized prices to evaluate {origin}")
-            subtotal = prices / 1000 + config["surcharge_eur_kwh"]
-            actual = subtotal.where(subtotal <= 0, subtotal * (1 + config["vat"]))
-            paths = gross.loc[uncertain, probabilities["scenario"]]
+            actual_gross_EUR_per_MWh = to_gross_EUR_per_kWh(
+                prices_net_EUR_per_MWh,
+                config["surcharge_EUR_per_kWh"],
+                config["vat_rate"],
+            ) * 1000
+            price_trajectories_gross_EUR_per_MWh = (
+                gross_prices_EUR_per_kWh.loc[
+                    uncertain, probabilities["scenario"]
+                ]
+                * 1000
+            )
             evaluation.append(
                 pd.DataFrame(
                     {
                         "origin": origin.isoformat(),
-                        "actual_eur_kwh": actual,
-                        "mean_eur_kwh": paths.mean(axis=1),
-                        "lower_80": paths.quantile(0.1, axis=1),
-                        "upper_80": paths.quantile(0.9, axis=1),
+                        "actual_gross_EUR_per_MWh": actual_gross_EUR_per_MWh,
+                        "mean_gross_EUR_per_MWh": (
+                            price_trajectories_gross_EUR_per_MWh.mean(axis=1)
+                        ),
+                        "lower_80_EUR_per_MWh": (
+                            price_trajectories_gross_EUR_per_MWh.quantile(0.1, axis=1)
+                        ),
+                        "upper_80_EUR_per_MWh": (
+                            price_trajectories_gross_EUR_per_MWh.quantile(0.9, axis=1)
+                        ),
                     }
                 )
             )
@@ -122,20 +274,32 @@ def main() -> None:
         results = pd.concat(evaluation).rename_axis("timestamp_utc")
         results.to_csv(run / "evaluation.csv")
         metrics = {
-            "mae_eur_kwh": float(
-                (results["actual_eur_kwh"] - results["mean_eur_kwh"])
-                .abs()
-                .mean()
+            "mae_EUR_per_MWh": mean_absolute_error_EUR_per_MWh(
+                results["actual_gross_EUR_per_MWh"],
+                results["mean_gross_EUR_per_MWh"],
             ),
             "nominal_80_coverage": float(
                 (
-                    (results["actual_eur_kwh"] >= results["lower_80"])
-                    & (results["actual_eur_kwh"] <= results["upper_80"])
+                    (
+                        results["actual_gross_EUR_per_MWh"]
+                        >= results["lower_80_EUR_per_MWh"]
+                    )
+                    & (
+                        results["actual_gross_EUR_per_MWh"]
+                        <= results["upper_80_EUR_per_MWh"]
+                    )
                 ).mean()
             ),
         }
         (run / "evaluation_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
         LOG.info("Evaluation metrics: %s", metrics)
+        if args.plot:
+            mae_plot_path = run / "monthly_mae_by_lead_day.png"
+            coverage_plot_path = run / "monthly_coverage_by_lead_day.png"
+            plot_monthly_mae(results, mae_plot_path)
+            plot_monthly_coverage(results, coverage_plot_path)
+            LOG.info("Saved monthly MAE plot: %s", mae_plot_path)
+            LOG.info("Saved monthly coverage plot: %s", coverage_plot_path)
 
     LOG.info("Generated %s forecasts", len(forecasts))
 

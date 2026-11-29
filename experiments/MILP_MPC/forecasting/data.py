@@ -8,6 +8,17 @@ import pandas as pd
 from . import YEARS, LOCAL_TZ
 
 
+def _column_name_with_SI_units(column: str) -> str:
+    """Normalize external lowercase price and power units to project naming."""
+    if column == "price_eur_mwh":
+        return "price_EUR_per_MWh"
+    if column.endswith("_price_eur_mwh"):
+        return f"{column.removesuffix('_price_eur_mwh')}_price_EUR_per_MWh"
+    if column.endswith("_mw"):
+        return f"{column.removesuffix('_mw')}_MW"
+    return column
+
+
 def load_data(data_dir: Path) -> pd.DataFrame:
     """Load aligned CSV pairs into a continuous UTC-indexed dataframe."""
     frames = []
@@ -21,6 +32,12 @@ def load_data(data_dir: Path) -> pd.DataFrame:
             f"weather_misc_data_{year}.csv",
         ):
             frame = pd.read_csv(data_dir / name)
+            frame = frame.rename(
+                columns={
+                    column: _column_name_with_SI_units(column)
+                    for column in frame.columns
+                }
+            )
             index = pd.DatetimeIndex(pd.to_datetime(frame.pop("datetime")))
             frame.index = index.tz_localize(
                 LOCAL_TZ, ambiguous="infer", nonexistent="raise"

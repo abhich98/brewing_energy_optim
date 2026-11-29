@@ -98,7 +98,8 @@ fall inside the validation period. The last few dates of each period are
 therefore excluded. The model stays fixed within each window; its inputs
 update at each origin. The runner reports MAE for each forecast day and
 overall, 80% interval coverage, and lag-one error correlations for observed
-errors and simulated paths.
+errors and simulated paths. Both training and forecast MAE use the same
+mean-absolute-error calculation on gross prices in EUR/MWh.
 
 The first two windows provide out-of-sample residuals for the third-window
 scenario check. After that check, residuals from all three windows calibrate
@@ -114,7 +115,7 @@ Use the directory printed by the training runner:
 ```bash
 uv run python experiments/MILP_MPC/run_price_forecast.py \
   --training-run experiments/MILP_MPC/results/price_forecasting/<training-run> \
-  --start 2025-01-01 --end 2025-12-28 --evaluate
+  --start 2025-01-01 --end 2025-12-28 --evaluate --plot
 ```
 
 Omit `--end` for a single forecast, or omit `--evaluate` when realized
@@ -126,6 +127,11 @@ probabilities. The known segment starts at 13:00 and extends through the end
 of D+1; the remaining segment covers D+2 and D+3. This known segment is not
 necessarily 24 elapsed hours. `evaluation.csv` and
 `evaluation_metrics.json` are produced only with `--evaluate`.
+With `--plot` (which requires `--evaluate`), the runner also saves
+`monthly_mae_by_lead_day.png` and `monthly_coverage_by_lead_day.png`. These
+show monthly MAE in gross EUR/MWh and empirical 80% interval coverage,
+respectively, split by D+2 and D+3. Month and lead-day groupings use
+Europe/Berlin local dates.
 
 The scenarios are independent draws from skforecast's recursive residual
 bootstrap, not a reduced set of clustered paths. Residuals are sampled at
@@ -134,6 +140,11 @@ guarantee realistic temporal dependence or interval coverage. In particular,
 using multi-step out-of-sample errors in a recursive bootstrap can overstate
 uncertainty; check the holdout coverage and correlation diagnostics before
 using the paths for decisions. A 10-path empirical 80% interval is coarse.
+
+### Future Work
+
+- Currently, the predictor variables use mean of the trailing 24-hour for many features, instead try the values from the last day (D-1) directly.
+
 
 ### Availability, timestamps and assumptions
 
@@ -159,12 +170,29 @@ using the paths for decisions. A 10-path empirical 80% interval is coarse.
   assumed publication time are configurable; the tariff assumptions still
   need verification against the German sources.
 
-Each runner writes a `manifest.json` and a copy of the configuration in its
-own `results/price_forecasting/` run directory. The manifest records the Git
-revision and tracked dirty status, the DVC metadata and status, actual CSV and source
-SHA-256 hashes, command, Python and package versions. Forecast manifests
-also hash the training manifest and snapshots used. The output directories
-are git-ignored; preserve them externally if they are needed for an audit.
-The runner warns when the local data differs from the DVC version; it still
-uses the local CSVs and records their hashes. DVC must be installed, as it
-is by the default `uv sync`. Only load trusted joblib snapshots.
+Before creating a run, both runners require (1) the committed DVC tracking file
+to match the local data according to `dvc status`, and (2) the forecasting
+module and both runner scripts to have no staged, unstaged, or untracked
+changes. If either check fails, the run stops with an error. The second check
+also ensures the recorded Git commit identifies the executable forecasting
+code. Use `--skip-gates` to bypass both checks; the run continues and logs the
+current Git commit and available DVC tracking commit/output versions, which
+are recorded in the manifest. With this option, uncommitted code or data may
+not be represented by those commit references. Each run's `manifest.json`
+contains only the current Git commit, the
+commit that last changed the DVC tracking file, and the DVC output path and
+version hash. A copy of the configuration is stored separately in the run
+directory. `dvc status` checks local data against the DVC-tracked version; it
+does not check that the DVC cache has been pushed to a remote. DVC must be
+installed, as it is by the default `uv sync`. Only load trusted joblib
+snapshots.
+
+### Reading forecast coverage
+
+The nominal target is the intended coverage level of a prediction interval:
+for example, an 80% interval is designed to contain the actual price about
+80% of the time. Empirical coverage is the observed fraction of evaluation
+prices that fall inside that interval. Comparing the two indicates whether
+the intervals are calibrated on the evaluated data; coverage below the target
+suggests intervals are too narrow, while higher coverage may indicate wider
+intervals than necessary.

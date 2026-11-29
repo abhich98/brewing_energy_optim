@@ -52,7 +52,7 @@ def make_features(
 
     next_day = local_origin.date() + timedelta(days=1)
     local_index = pd.DatetimeIndex(data.index).tz_convert(LOCAL_TZ)
-    published = data.loc[local_index.date == next_day, "price_eur_mwh"]
+    published = data.loc[local_index.date == next_day, "price_EUR_per_MWh"]
     if len(published) not in (23, 24, 25):
         raise ValueError(f"Missing published day-ahead prices for {next_day}")
 
@@ -62,8 +62,8 @@ def make_features(
     hourly = hourly.reindex(range(24)).interpolate(limit_direction="both")
 
     # Use only the latest observation and trailing 24 hours available at origin.
-    observed = data.loc[[origin]].iloc[0].drop("price_eur_mwh")
-    recent = data.loc[:origin].tail(24).drop(columns="price_eur_mwh")
+    observed = data.loc[[origin]].iloc[0].drop("price_EUR_per_MWh")
+    recent = data.loc[:origin].tail(24).drop(columns="price_EUR_per_MWh")
     if len(recent) != 24:
         raise ValueError(f"Missing 24-hour predictor history at {origin}")
 
@@ -87,7 +87,7 @@ def make_features(
     features["is_holiday"] = [
         int(day in german_holidays) for day in local_targets.date
     ]
-    features["lead_hours"] = (targets - origin).total_seconds() / 3600
+    features["lead_hrs"] = (targets - origin).total_seconds() / 3600
 
     return features
 

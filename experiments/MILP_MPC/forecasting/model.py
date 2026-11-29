@@ -9,6 +9,7 @@ from skforecast.recursive import ForecasterRecursive
 from xgboost import XGBRegressor
 
 from . import LOCAL_TZ
+from .metrics import mean_absolute_error_EUR_per_MWh, to_gross_EUR_per_kWh
 from forecasting.features import get_local_origin, make_features
 
 
@@ -25,7 +26,7 @@ def fit_model(
         lags=[1, 24, 48, 72, 168],
     )
     forecaster.fit(
-        y=data.loc[exog.index, "price_eur_mwh"],
+        y=data.loc[exog.index, "price_EUR_per_MWh"],
         exog=exog,
         store_in_sample_residuals=False,
     )
@@ -46,7 +47,7 @@ def get_forecast_inputs(
 
     targets = pd.date_range(start, end, freq="h", inclusive="left")
     history_end = start - pd.Timedelta(hours=1)
-    history = data.loc[:history_end, "price_eur_mwh"].tail(window_size)
+    history = data.loc[:history_end, "price_EUR_per_MWh"].tail(window_size)
 
     if len(history) != window_size or history.index[-1] != history_end:
         raise ValueError(f"Insufficient published price history for {origin}")
@@ -60,9 +61,26 @@ def evaluate(
     start: date,
     end: date,
     stride_days: int,
+    surcharge_EUR_per_kWh: float,
+    vat_rate: float,
     n_boot: int = 0,
 ) -> tuple[pd.DataFrame, dict]:
-    """Backtest daily 13:00 forecasts whose D+2 and D+3 end within the window."""
+    """Backtest at daily origins and score gross prices in EUR/MWh.
+
+    Args:
+        forecaster: Fitted recursive forecaster.
+        data: Historical net prices and predictors indexed by UTC timestamps.
+        start: First Europe/Berlin forecast-origin date to evaluate.
+        end: Last date in the validation period, inclusive.
+        stride_days: Days between consecutive forecast origins.
+        surcharge_EUR_per_kWh: Fixed tariff surcharge.
+        vat_rate: VAT rate applied to positive price subtotals.
+        n_boot: Optional number of bootstrap trajectories for coverage metrics.
+
+    Returns:
+        Forecast rows indexed by UTC target timestamps and summary metrics.
+        Price conversion does not change timestamps or their timezone.
+    """
     records = []
     actual_correlations = []
     scenario_correlations = []
@@ -70,16 +88,26 @@ def evaluate(
     for day in pd.date_range(start, end - timedelta(days=3), freq=f"{stride_days}D"):
         origin = get_local_origin(day.date())
         history, exog = get_forecast_inputs(data, origin, forecaster.window_size)
-        actual = data["price_eur_mwh"].reindex(exog.index)
-        if actual.isna().any():
+        actual_net_EUR_per_MWh = data["price_EUR_per_MWh"].reindex(exog.index)
+        if actual_net_EUR_per_MWh.isna().any():
             raise ValueError(f"Missing evaluation prices for {origin}")
-        prediction = forecaster.predict(steps=len(exog), last_window=history, exog=exog)
+        prediction_net_EUR_per_MWh = forecaster.predict(
+            steps=len(exog), last_window=history, exog=exog
+        )
+        actual_gross_EUR_per_MWh = to_gross_EUR_per_kWh(
+            actual_net_EUR_per_MWh, surcharge_EUR_per_kWh, vat_rate
+        ) * 1000
+        prediction_gross_EUR_per_MWh = to_gross_EUR_per_kWh(
+            prediction_net_EUR_per_MWh, surcharge_EUR_per_kWh, vat_rate
+        ) * 1000
 
         frame = pd.DataFrame(
             {
                 "origin": origin.isoformat(),
-                "actual": actual,
-                "prediction": prediction,
+                "actual_net_EUR_per_MWh": actual_net_EUR_per_MWh,
+                "prediction_net_EUR_per_MWh": prediction_net_EUR_per_MWh,
+                "actual_gross_EUR_per_MWh": actual_gross_EUR_per_MWh,
+                "prediction_gross_EUR_per_MWh": prediction_gross_EUR_per_MWh,
                 "day_ahead": [
                     (target.date() - origin.date()).days
                     for target in pd.DatetimeIndex(exog.index).tz_convert(
@@ -100,10 +128,19 @@ def evaluate(
                 use_binned_residuals=False,
                 random_state=day.date().toordinal(),
             )
-            frame["lower_80"] = paths.quantile(0.1, axis=1)
-            frame["upper_80"] = paths.quantile(0.9, axis=1)
-            actual_correlations.append((actual - prediction).autocorr())
-            residual_paths = paths.subtract(prediction, axis=0)
+            paths_gross_EUR_per_MWh = to_gross_EUR_per_kWh(
+                paths, surcharge_EUR_per_kWh, vat_rate
+            ) * 1000
+            frame["lower_80_EUR_per_MWh"] = paths_gross_EUR_per_MWh.quantile(
+                0.1, axis=1
+            )
+            frame["upper_80_EUR_per_MWh"] = paths_gross_EUR_per_MWh.quantile(
+                0.9, axis=1
+            )
+            actual_correlations.append(
+                (actual_net_EUR_per_MWh - prediction_net_EUR_per_MWh).autocorr()
+            )
+            residual_paths = paths.subtract(prediction_net_EUR_per_MWh, axis=0)
             scenario_correlations.extend(
                 residual_paths[column].autocorr() for column in residual_paths.columns
             )
@@ -113,12 +150,20 @@ def evaluate(
     if not records:
         raise ValueError("Validation period has no complete D+2/D+3 forecast origins")
     result = pd.concat(records).rename_axis("timestamp")
-    errors = (result["actual"] - result["prediction"]).abs()
 
     metrics = {
-        "mae_eur_mwh": float(errors.mean()),
-        "mae_d2_eur_mwh": float(errors[result["day_ahead"] == 2].mean()),
-        "mae_d3_eur_mwh": float(errors[result["day_ahead"] == 3].mean()),
+        "mae_EUR_per_MWh": mean_absolute_error_EUR_per_MWh(
+            result["actual_gross_EUR_per_MWh"],
+            result["prediction_gross_EUR_per_MWh"],
+        ),
+        "mae_d2_EUR_per_MWh": mean_absolute_error_EUR_per_MWh(
+            result.loc[result["day_ahead"] == 2, "actual_gross_EUR_per_MWh"],
+            result.loc[result["day_ahead"] == 2, "prediction_gross_EUR_per_MWh"],
+        ),
+        "mae_d3_EUR_per_MWh": mean_absolute_error_EUR_per_MWh(
+            result.loc[result["day_ahead"] == 3, "actual_gross_EUR_per_MWh"],
+            result.loc[result["day_ahead"] == 3, "prediction_gross_EUR_per_MWh"],
+        ),
         "n_origins": len(records),
         "n_hours": len(result),
     }
@@ -126,8 +171,8 @@ def evaluate(
     if n_boot:
         metrics["nominal_80_coverage"] = float(
             (
-                (result["actual"] >= result["lower_80"])
-                & (result["actual"] <= result["upper_80"])
+                (result["actual_gross_EUR_per_MWh"] >= result["lower_80_EUR_per_MWh"])
+                & (result["actual_gross_EUR_per_MWh"] <= result["upper_80_EUR_per_MWh"])
             ).mean()
         )
         observed = pd.Series(actual_correlations).dropna()
@@ -155,6 +200,6 @@ def candidate_parameters(config: dict) -> list[dict]:
 def set_calibration(forecaster: ForecasterRecursive, residual_data: pd.DataFrame) -> None:
     """Store chronological out-of-sample errors for bootstrapping."""
     forecaster.set_out_sample_residuals(
-        y_true=residual_data["actual"].to_numpy(dtype=float),
-        y_pred=residual_data["prediction"].to_numpy(dtype=float),
+        y_true=residual_data["actual_net_EUR_per_MWh"].to_numpy(dtype=float),
+        y_pred=residual_data["prediction_net_EUR_per_MWh"].to_numpy(dtype=float),
     )

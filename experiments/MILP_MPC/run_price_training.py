@@ -87,18 +87,22 @@ def main() -> None:
                 pd.Timestamp(window["start"]).date(),
                 pd.Timestamp(window["end"]).date(),
                 config["validation_stride_days"],
+                surcharge_EUR_per_kWh=config["surcharge_EUR_per_kWh"],
+                vat_rate=config["vat_rate"],
             )
             fold_results.append(result)
             fold_metrics.append(metrics)
-        score = sum(item["mae_eur_mwh"] for item in fold_metrics) / len(fold_metrics)
+        score = sum(
+            item["mae_EUR_per_MWh"] for item in fold_metrics
+        ) / len(fold_metrics)
         scores.append(
             {
                 "parameters": params,
                 "folds": fold_metrics,
-                "mean_mae_eur_mwh": score,
+                "mean_mae_EUR_per_MWh": score,
             }
         )
-        LOG.info("Candidate %s: MAE %.3f EUR/MWh", params, score)
+        LOG.info("Candidate %s: MAE %.3f EUR/MWh (gross)", params, score)
         if score < best_score:
             best_score, best_params = score, params
             best_residuals = pd.concat(fold_results)
@@ -116,6 +120,8 @@ def main() -> None:
         pd.Timestamp(holdout["start"]).date(),
         pd.Timestamp(holdout["end"]).date(),
         config["validation_stride_days"],
+        surcharge_EUR_per_kWh=config["surcharge_EUR_per_kWh"],
+        vat_rate=config["vat_rate"],
         n_boot=config["scenarios"],
     )
     holdout_predictions.to_csv(run / "holdout_predictions.csv")
