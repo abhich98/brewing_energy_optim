@@ -1,0 +1,23 @@
+{
+  "data_dir": "data",
+  "training_start": "2023-02-01",
+  "validation_windows": [
+    {"train_end": "2024-03-31", "start": "2024-04-01", "end": "2024-06-30"},
+    {"train_end": "2024-06-30", "start": "2024-07-01", "end": "2024-09-30"},
+    {"train_end": "2024-09-30", "start": "2024-10-01", "end": "2024-12-31"}
+  ],
+  "parameter_grid": {
+    "n_estimators": [300, 600],
+    "max_depth": [3, 5, 7],
+    "learning_rate": [0.03, 0.1],
+    "min_child_weight": [1, 5],
+    "subsample": [0.8, 1.0]
+  },
+  "tuning_candidates": 10,
+  "validation_stride_days": 1,
+  "snapshot_months": ["2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12"],
+  "scenarios": 10,
+  "seed": 42,
+  "surcharge_eur_kwh": 0.033,
+  "vat": 0.19
+}

@@ -40,18 +40,26 @@ To this end, the project is developing a stochastic MPC framework that incorpora
 - **Two kinds of temperature requirement.** If the prediction horizon ends before the deadline, the controller sets an *intermediate milestone*: a temperature upper bound that follows a fourth-power cooling curve, with a configurable tolerance. If the deadline falls within the horizon, the MILP must reach the target by the deadline with no tolerance above the target. Neither requirement is a soft penalty. Meeting a milestone does not guarantee that the deadline can still be met.
 - **Rolling horizon.** Only the first shared action is applied to the plant. The controller then re-observes the tank, updates the forecasts, and re-solves at the next decision point.
 - **Physics model.** Tank temperature follows the cooling-capacity curve and a linear heat exchange with the ambient temperature, $UA(T_{\mathrm{ambient}}-T)$, following von Hayn (2025) [1]. This is a prediction model, not a verified description of the FMU's internals.
-- **Forecasting.** XGBoost price forecasting is planned, with chronological training and validation and models updated through offline monthly snapshots during the 2025 evaluation. The scenario-generation method is still an open design decision.
+- **Forecasting.** XGBoost price forecasting uses chronological training and validation, offline monthly snapshots for 2025 and bootstrapped price paths. See [docs/PRICE_FORECASTING.md](docs/PRICE_FORECASTING.md) for run instructions and assumptions.
 
 ### Current status
 
-- Implemented: the standalone two-stage stochastic cooling MILP, input validation, and tests. See [docs/STOCHASTIC_COOLING_MILP.md](docs/STOCHASTIC_COOLING_MILP.md).
-- Planned: configurable optimality-gap acceptance, a heuristic warm-start trajectory, the stochastic MPC controller, the forecast-provider contract, and the FMU integration runner.
+- Implemented: the standalone two-stage stochastic cooling MILP, input validation, forecast scripts and tests. See [docs/STOCHASTIC_COOLING_MILP.md](docs/STOCHASTIC_COOLING_MILP.md).
+- Planned: configurable optimality-gap acceptance, a heuristic warm-start trajectory, the stochastic MPC controller, and the FMU integration runner.
 
 ## Installation details
 
 On Linux x86-64, `uv` installs the CPU build of PyTorch. The project pins `marshmallow` and `polars` to versions compatible with the weather dependencies used by the current `eta_utility` installation.
 
 The bundled FMU includes a Linux binary as well as a Windows binary.
+
+## Important documentation
+
+- PLANS [1](PLAN.md) and [2](PLAN2.md) 
+- [Cooling Model](docs/COOLING_MILP.md)
+- [Stochastic Cooling MILP](docs/STOCHASTIC_COOLING_MILP.md)
+- [Price Forecasting](docs/PRICE_FORECASTING.md)
+
 
 # References
 

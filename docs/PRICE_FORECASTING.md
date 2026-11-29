@@ -1,0 +1,170 @@
+### **1. What the thesis actually does**
+
+In the thesis's Section 2.3.1.3 and 8.1.1.2 (printed page 173), von Hayn describes the gross price as the **ENTSO-E Day-Ahead net price plus taxes and levies**. The dissertation does not appear to provide a detailed item-by-item tariff breakdown for Veltins in that section.
+
+For year 2023,
+$$
+K_{\text{Umlagen}} = 2.86 \text{ ct/kWh}
+$$
+and the price equation for the gross electricity price can be written as:
+$$
+P_{\text{gross}} = ( P_{\text{net}} + K_{\text{Umlagen}} ) ( 1 + {\text{VAT}} )
+$$
+
+For the 2025 simulation, reconstruct a plausible gross electricity price for a German industrial brewery.
+
+### **2. Electricity price components for 2025**
+
+For a brewery in Germany, these are the components I would consider:
+
+Component |	2023 (thesis)	| 2025 (standard industrial comparison)
+--- | --- | ---
+Konzessionsabgabe	| 0.11	| 0.11
+KWKG	| 0.36	| 0.277
+§19 StromNEV / special grid-use surcharge	| 0.26	| 0.05*
+Offshore	| 0.59	| 0.816
+Electricity tax	| 1.54	| 2.05**
+Total (ct/kWh)	| 2.86	| **~3.3**
+
+The 2025 rates above are documented in industry publications summarising the statutory charges.
+
+
+#### **The §19 surcharge is consumption-dependent**
+
+The 1.558 ct/kWh rate is the standard LV A category, generally associated with consumption up to 1 million kWh per consumption point. Higher-consumption categories have different rates. A brewery's actual annual electricity consumption and qualifying status matter here. LV B (0.05 ct/kWh) applies to higher-consumption categories.
+
+
+### **3. My recommended calculation for your simulation**
+
+For a simplified, transparent, spot-price-based model, I would use:
+
+$$ 
+    
+    p_t^{\mathrm{gross}} = \left( p_t^{\mathrm{spot}} + p^{\mathrm{fixed}} \right) (1+\mathrm{VAT}) 
+$$\\[
+
+where prices are in €/kWh, and:
+
+$$
+p^{\mathrm{fixed}} = p^{\mathrm{Stromsteuer}} +p^{\mathrm{KWKG}} +p^{\mathrm{Offshore}} +p^{\mathrm{Netznutzung}} +p^{\mathrm{Konzession}} 
+$$
+
+Using the LV B category and standard electricity tax:
+
+$$
+\boxed{ p_t^{\mathrm{gross}} = \left(p_t^{\mathrm{spot}}+3.3\right)\times1.19 }
+$$
+when $p_t^{\mathrm{spot}}+3.3 > 0$, $VAT$ is 0 otherwise. Here $p_t^{\mathrm{spot}}$ is the spot price in **ct/kWh**.
+
+### **4. Sources**
+
+- [BMWE – Electricity price composition](https://www.bundeswirtschaftsministerium.de/Redaktion/DE/FAQ/Energiepreise/strompreis-01.html?utm_source=chatgpt.com) – components of German electricity prices.
+- [BMWE – Why different levies and charges exist](https://www.bundeswirtschaftsministerium.de/Redaktion/DE/FAQ/Energiepreise/strompreis-02.html?utm_source=chatgpt.com) – explanation of network charges, KWKG, §19 and offshore surcharge.
+- [ISPEX – Statutory electricity charges for 2025](https://www.ispex.de/wp-content/uploads/2024/10/ISPEX-Umlagen-Abgaben-Steuer-Strom-2025.pdf?utm_source=chatgpt.com) – rates for 2025.
+- [Enplify – Electricity ancillary charges 2025](https://www.enplify.de/storage/uploads/f1cfad16-f333-4913-8091-cd3db9c4defa/enp_Nebenkosten-2025_Netzentgelte-final_2025-01-07.pdf?utm_source=chatgpt.com) – rates and consumption categories.
+
+
+*SOUNDS GOOD, NEED TO CHECK WITH THE GERMAN SOURCES FOR ACCURACY*
+
+---
+
+## Forecasting pipeline
+
+The scripts under `experiments/MILP_MPC` forecast net German day-ahead prices
+with XGBoost and skforecast's `ForecasterRecursive`. They use the existing
+2023–2025 CSVs without modifying them. Install the project dependencies with
+`uv sync`.
+
+### Training and validation
+
+From the repository root, run:
+
+```bash
+uv run python experiments/MILP_MPC/run_price_training.py
+```
+
+The runner prints its unique output directory. It samples 10 hyperparameter
+configurations with a fixed seed, selects by mean MAE across the first two
+windows, and checks the selected model on the third:
+
+| Training through | Forecast-origin validation period |
+|---|---|
+| 31 March 2024 | April–June 2024 |
+| 30 June 2024 | July–September 2024 |
+| 30 September 2024 | October–December 2024 |
+
+Each window includes daily 13:00 forecast origins whose complete D+2 and D+3
+fall inside the validation period. The last few dates of each period are
+therefore excluded. The model stays fixed within each window; its inputs
+update at each origin. The runner reports MAE for each forecast day and
+overall, 80% interval coverage, and lag-one error correlations for observed
+errors and simulated paths.
+
+The first two windows provide out-of-sample residuals for the third-window
+scenario check. After that check, residuals from all three windows calibrate
+the 2025 monthly snapshots, which are trained only through the end of the
+preceding month. These residuals come from earlier, differently trained
+models and may not represent 2025 errors. Selection on the first two windows
+can also make those residuals optimistic.
+
+### Generating and evaluating scenarios
+
+Use the directory printed by the training runner:
+
+```bash
+uv run python experiments/MILP_MPC/run_price_forecast.py \
+  --training-run experiments/MILP_MPC/results/price_forecasting/<training-run> \
+  --start 2025-01-01 --end 2025-12-28 --evaluate
+```
+
+Omit `--end` for a single forecast, or omit `--evaluate` when realized
+prices are unavailable. The 2025 CSV ends on 31 December, so 28 December is
+the last origin for which both D+2 and D+3 can be evaluated completely.
+For each origin, `scenarios.csv` contains UTC timestamps, a known-price flag,
+and 10 gross EUR/kWh trajectories; `probabilities.csv` gives equal
+probabilities. The known segment starts at 13:00 and extends through the end
+of D+1; the remaining segment covers D+2 and D+3. This known segment is not
+necessarily 24 elapsed hours. `evaluation.csv` and
+`evaluation_metrics.json` are produced only with `--evaluate`.
+
+The scenarios are independent draws from skforecast's recursive residual
+bootstrap, not a reduced set of clustered paths. Residuals are sampled at
+each step and the simulated values feed later price lags. This does not
+guarantee realistic temporal dependence or interval coverage. In particular,
+using multi-step out-of-sample errors in a recursive bootstrap can overstate
+uncertainty; check the holdout coverage and correlation diagnostics before
+using the paths for decisions. A 10-path empirical 80% interval is coarse.
+
+### Availability, timestamps and assumptions
+
+- Every forecast is made at **13:00 Europe/Berlin**, assuming D+1 prices have
+  been published and the timestamped predictor observations through 13:00
+  are available. Actual publication delays are not present in the CSVs and
+  must be verified before operational use.
+- Inputs are localized to Berlin with the repeated autumn hour ordered as
+  supplied, then indexed in UTC. Calendar, weekend and NRW holiday features
+  use Berlin-local time. Missing, non-finite, misaligned or non-hourly inputs
+  are rejected.
+- For each forecast origin, every non-German-price predictor contributes its
+  latest value and its trailing 24-hour mean. The published D+1 prices and
+  historical German-price lags are also used. Future realized weather,
+  generation, load, neighboring prices and German prices are never supplied
+  as future predictors. Historical training rows alternate between D+2 and
+  D+3 origins to expose the model to both lead times.
+- For the 24 D+1 hourly price features, the two autumn 02:00 prices are
+  averaged and a missing spring 02:00 is interpolated. The actual published
+  prices and the recursive price history retain both distinct UTC hours.
+- Gross prices use the provisional formula above: add 0.033 EUR/kWh to net
+  EUR/kWh, then apply 19% VAT only if the subtotal is positive. Rates and the
+  assumed publication time are configurable; the tariff assumptions still
+  need verification against the German sources.
+
+Each runner writes a `manifest.json` and a copy of the configuration in its
+own `results/price_forecasting/` run directory. The manifest records the Git
+revision and tracked dirty status, the DVC metadata and status, actual CSV and source
+SHA-256 hashes, command, Python and package versions. Forecast manifests
+also hash the training manifest and snapshots used. The output directories
+are git-ignored; preserve them externally if they are needed for an audit.
+The runner warns when the local data differs from the DVC version; it still
+uses the local CSVs and records their hashes. DVC must be installed, as it
+is by the default `uv sync`. Only load trusted joblib snapshots.

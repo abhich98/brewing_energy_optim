@@ -6,10 +6,18 @@ readme = "README.md"
 requires-python = "<3.12,>=3.11"
 dependencies = [
     "eta-utility[eta-x]>=3.3.1",
+    "holidays>=0.109",
+    "joblib>=1.6.0",
     "marshmallow<4",
+    "numpy>=1.26.4",
+    "pandas>=2.2.3",
     "polars>=0.20.10,<1",
     "pyomo>=6.6.2,<7",
+    "pyscipopt>=6.3.0",
+    "scikit-learn>=1.4.2",
+    "skforecast>=0.25.0",
     "torch==2.0.0",
+    "xgboost-cpu>=3.2.0",
 ]
 
 [tool.uv.sources]
@@ -19,3 +27,8 @@ torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux' and platform_
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
+
+[dependency-groups]
+dev = [
+    "dvc>=3.67.1",
+]
