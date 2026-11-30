@@ -5,8 +5,8 @@ Build a **single-tank, closed-loop controller** using the existing Gärtank FMU 
 ### 1. Forecasts and uncertainty
 
 - Use XGBoost with the user-provided **2025 price datasets**.
-- Treat the first configurable 24 hours as known prices and represent the following 48 hours with weighted scenarios.
-- **Design gate:** decide how to generate and calibrate scenarios before implementing the forecast provider. Prevent future realized prices from leaking into forecasts.
+- Treat prices already published at the forecast origin as known, and represent D+2 and D+3 with weighted scenarios. The shared first-stage cooling period remains separately configurable.
+- Generate N (user-configurable) equally weighted skforecast bootstrapped price paths using out-of-sample residuals. Evaluate coverage and temporal dependence; prevent future realized prices from leaking into forecasts.
 - Provide an ambient-temperature estimate for every interval of the full prediction horizon (e.g. 1–3 days) for the heat-exchange model. A constant estimate is a simple option; a time-varying forecast is another.
 - As a candidate, adapt Adrian’s day-ahead method: average temperatures at corresponding times over previous days and shift the forecast so its initial value matches the current measurement. His cycle-1 configuration uses three previous days. Extend the method carefully for multi-day horizons using only data available at the forecast time.
 - Validate timestamps, units, probabilities, missing data, and daylight-saving transitions.
@@ -15,7 +15,7 @@ Build a **single-tank, closed-loop controller** using the existing Gärtank FMU 
 - **Predictors**: calendar and holidays, prices already published, and recent observations from the four weather locations. Estimate future weather from past observations rather than using future actual weather.
 - **Training**: expanding-window validation across 2024, followed by offline monthly model snapshots for 2025. Each snapshot uses only information available by its cutoff.
 - **MPC input**: known published prices plus configurable, probability-weighted trajectories for D+2 and D+3. Confidence intervals may supplement these, but cannot replace joint scenarios.
-- **Open research**: how to generate and calibrate scenarios. Validate timestamp alignment, daylight-saving transitions, and the assumed 13:00 publication time.
+- **Validation**: tune on two expanding 2024 windows and check a third holdout window, then create monthly 2025 snapshots. Validate timestamp alignment, daylight-saving transitions, coverage, dependence, and the assumed 13:00 publication time.
 
 
 ### 2. Stochastic cooling MILP
@@ -64,4 +64,6 @@ Tests should cover scenario non-anticipativity and the influence of later prices
 
 Update `COOLING_MILP.md` and `TEST_CASES.md` with the stochastic formulation, assumptions, and run instructions.
 
-**Open decision:** the XGBoost scenario-generation method remains a gated design choice. No implementation has started.
+**Forecast status:** standalone training and scenario runners and a forecast
+provider are implemented. Their availability and tariff assumptions require
+verification; the stochastic controller and FMU integration remain separate.
