@@ -28,9 +28,9 @@ from .base_optimizer import BaseCoolingOptimizer
 
 @dataclass(frozen=True)
 class CoolingConfig:
-    temperature_initial_K: float
-    temperature_target_K: float
-    terminal_temperature_tolerance_K: float
+    initial_temperature_K: float
+    target_temperature_K: float
+    target_temperature_tolerance_K: float
     # Temperature breakpoints define model bounds and cooling-capacity interpolation.
     temperature_breakpoints_K: list[float]
     tank_volume_m3: float
@@ -46,8 +46,8 @@ class CoolingConfig:
 
     def __post_init__(self) -> None:
         numeric = (
-            self.temperature_initial_K, self.temperature_target_K,
-            self.terminal_temperature_tolerance_K, *self.temperature_breakpoints_K, 
+            self.initial_temperature_K, self.target_temperature_K,
+            self.target_temperature_tolerance_K, *self.temperature_breakpoints_K, 
             self.tank_volume_m3, self.beer_density_kg_per_m3,
             self.beer_heat_capacity_J_per_kg_K, self.eer,
             self.heat_transfer_UA_W_per_K,
@@ -61,15 +61,15 @@ class CoolingConfig:
             raise ValueError("Tank properties, and EER must be positive.")
 
         points = self.temperature_breakpoints_K
-        if (len(points) < 2 or points[0] > self.temperature_target_K
+        if (len(points) < 2 or points[0] > self.target_temperature_K
                 or any(a >= b for a, b in zip(points, points[1:]))):
             raise ValueError("Breakpoints must increase strictly and cover the target temperature.")
-        if not self.temperature_target_K < self.temperature_initial_K <= points[-1]:
+        if not self.target_temperature_K < self.initial_temperature_K <= points[-1]:
             raise ValueError("Initial temperature must be above the target and within the breakpoint range.")
         if points[0] < 273.15 or cooling_capacity_W(points[0]) < 0:
             raise ValueError("The breakpoint range must have nonnegative cooling capacity.")
-        if self.terminal_temperature_tolerance_K < 0:
-            raise ValueError("Terminal tolerance must be nonnegative.")
+        if self.target_temperature_tolerance_K < 0:
+            raise ValueError("Terminal/target tolerance must be nonnegative.")
 
         if not self.prices_EUR_per_kWh:
             raise ValueError("At least one price interval is required.")
@@ -150,10 +150,10 @@ def build_model(config: CoolingConfig) -> ConcreteModel:
     )
 
     # Constraints
-    model.initial = Constraint(expr=model.temperature_K[0] == config.temperature_initial_K)
+    model.initial = Constraint(expr=model.temperature_K[0] == config.initial_temperature_K)
     model.terminal = Constraint(
         expr=model.temperature_K[n]
-        <= config.temperature_target_K + config.terminal_temperature_tolerance_K
+        <= config.target_temperature_K + config.target_temperature_tolerance_K
     )
     model.capacity_curve = Piecewise(
         model.intervals,
@@ -283,7 +283,7 @@ def schedule_rows(model: ConcreteModel, config: CoolingConfig) -> list[dict[str,
     return rows
 
 
-class DeterministicCoolingOptimizer(BaseCoolingOptimizer):
+class DeterministicCoolingOptimizer(BaseCoolingOptimizer[ConcreteModel]):
     """Provide the deterministic model through the shared optimizer interface."""
 
     def __init__(self, config: CoolingConfig, time_limit_s: float | None = None) -> None:

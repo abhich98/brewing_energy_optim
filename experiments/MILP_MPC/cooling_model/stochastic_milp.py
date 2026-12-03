@@ -11,7 +11,7 @@ from pyomo.environ import (
 )
 
 from .base_optimizer import BaseCoolingOptimizer
-from .cooling_milp import CoolingConfig, cooling_capacity_W, solve_model
+from .milp import CoolingConfig, cooling_capacity_W, solve_model
 
 
 @dataclass(frozen=True)
@@ -22,8 +22,6 @@ class StochasticCoolingConfig:
     prices_EUR_per_kWh: list[list[float]]
     probabilities: list[float]
     first_stage_intervals: int
-    completion_target_K: float
-    terminal_upper_K: float
     deadline_state: int | None = None
 
     def __post_init__(self) -> None:
@@ -36,7 +34,7 @@ class StochasticCoolingConfig:
         if any(len(prices) != n for prices in self.prices_EUR_per_kWh):
             raise ValueError("Every price scenario must cover every interval.")
         numbers = [
-            self.completion_target_K, self.terminal_upper_K, *self.probabilities,
+            *self.probabilities,
             *(price for prices in self.prices_EUR_per_kWh for price in prices),
         ]
         if not all(math.isfinite(x) for x in numbers):
@@ -49,21 +47,16 @@ class StochasticCoolingConfig:
             self.first_stage_intervals, int
         ) or not 0 <= self.first_stage_intervals <= n:
             raise ValueError("First-stage boundary must be an interval boundary.")
-        lower = self.physical.temperature_breakpoints_K[0]
-        if not lower <= self.completion_target_K < self.physical.temperature_initial_K:
-            raise ValueError("Completion target must lie between the physical minimum and initial temperature.")
-        if self.terminal_upper_K < self.completion_target_K:
-            raise ValueError("Terminal upper bound must not be below the completion target.")
         if self.deadline_state is not None:
             if isinstance(self.deadline_state, bool) or not isinstance(self.deadline_state, int) or not (
                 1 <= self.deadline_state <= n
             ):
                 raise ValueError("Deadline must be an interval boundary within the horizon.")
-            if self.terminal_upper_K != self.completion_target_K:
-                raise ValueError("Deadline requirement cannot exceed the completion target.")
+            if not math.isfinite(self.physical.target_temperature_K + self.physical.target_temperature_tolerance_K):
+                raise ValueError("Target temperature plus tolerance must be finite.")
 
 
-class StochasticCoolingOptimizer(BaseCoolingOptimizer):
+class StochasticCoolingOptimizer(BaseCoolingOptimizer[ConcreteModel]):
     """Build the stochastic model without interacting with the FMU."""
 
     def __init__(self, config: StochasticCoolingConfig, time_limit_s: float | None = None) -> None:
@@ -94,8 +87,7 @@ class StochasticCoolingOptimizer(BaseCoolingOptimizer):
         model.power_W = Expression(model.scenarios, model.intervals, rule=lambda m, s, t: 1000 * m.power_kW[s, t])
 
         # Constraints
-        model.initial = Constraint(model.scenarios, rule=lambda m, s: m.temperature_K[s, 0] == p.temperature_initial_K)
-        model.initial_completion = Constraint(model.scenarios, rule=lambda m, s: m.completed[s, 0] == 0)
+        model.initial = Constraint(model.scenarios, rule=lambda m, s: m.temperature_K[s, 0] == p.initial_temperature_K)
         model.capacity_curve = Piecewise(
             model.scenarios, model.intervals, model.capacity_kW, model.temperature_K,
             pw_pts=p.temperature_breakpoints_K,
@@ -108,8 +100,15 @@ class StochasticCoolingOptimizer(BaseCoolingOptimizer):
         model.capacity_lower = Constraint(model.scenarios, model.intervals, rule=lambda m, s, t: m.power_kW[s, t] >= m.capacity_kW[s, t] - qmax * (1 - m.cooling_on[s, t]))
         model.no_cooling_after_completion = Constraint(model.scenarios, model.intervals, rule=lambda m, s, t: m.cooling_on[s, t] <= 1 - m.completed[s, t])
         model.completion_monotonic = Constraint(model.scenarios, model.intervals, rule=lambda m, s, t: m.completed[s, t + 1] >= m.completed[s, t])
-        model.completed_temperature = Constraint(model.scenarios, model.states, rule=lambda m, s, t: m.temperature_K[s, t] <= c.completion_target_K + (high - c.completion_target_K) * (1 - m.completed[s, t]))
-        model.incomplete_temperature = Constraint(model.scenarios, model.states, rule=lambda m, s, t: m.temperature_K[s, t] >= c.completion_target_K - (c.completion_target_K - low) * m.completed[s, t])
+        if c.deadline_state is None:
+            for s in model.scenarios:
+                for t in model.states:
+                    model.completed[s, t].fix(0)
+        else:
+            target = p.target_temperature_K
+            upper = target + p.target_temperature_tolerance_K
+            model.completed_temperature = Constraint(model.scenarios, model.states, rule=lambda m, s, t: m.temperature_K[s, t] <= high + (upper - high) * m.completed[s, t])
+            model.incomplete_temperature = Constraint(model.scenarios, model.states, rule=lambda m, s, t: m.temperature_K[s, t] >= upper - (upper - target) * m.completed[s, t])
 
         def dynamic_residual(m, s, t):
             return m.temperature_K[s, t + 1] - m.temperature_K[s, t] - p.interval_durations_s[t] / mass * (
@@ -127,7 +126,7 @@ class StochasticCoolingOptimizer(BaseCoolingOptimizer):
         model.frozen_lower = Constraint(model.scenarios, model.intervals, rule=lambda m, s, t: m.temperature_K[s, t + 1] - m.temperature_K[s, t] >= -(high - low) * (1 - m.completed[s, t]))
         model.shared = Constraint(model.scenarios, model.intervals, rule=lambda m, s, t: m.cooling_on[s, t] == m.cooling_on[0, t] if s and t < c.first_stage_intervals else Constraint.Skip)
         if c.deadline_state is None:
-            model.terminal = Constraint(model.scenarios, rule=lambda m, s: m.temperature_K[s, n] <= c.terminal_upper_K)
+            model.terminal = Constraint(model.scenarios, rule=lambda m, s: m.temperature_K[s, n] <= p.target_temperature_K)
         else:
             model.terminal = Constraint(model.scenarios, rule=lambda m, s: m.completed[s, c.deadline_state] == 1)
 

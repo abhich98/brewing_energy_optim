@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
-import logging
 import math
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TypedDict
 
+from eta_utility import get_logger
 from pyscipopt import Model, Variable, quicksum
 
 from .base_optimizer import BaseCoolingOptimizer
-from .cooling_milp import cooling_capacity_W
-from .stochastic_cooling_milp import StochasticCoolingConfig
+from .milp import cooling_capacity_W
+from .stochastic_milp import StochasticCoolingConfig
 
-logger = logging.getLogger(__name__)
+logger = get_logger().getChild(__name__)
+
+
+class _ThermalInputs(TypedDict):
+    points: Sequence[float]
+    capacities: Sequence[float]
+    durations_s: Sequence[float]
+    ambient_temperatures_K: Sequence[float]
+    heat_transfer_UA_W_per_K: float
+    thermal_mass_J_per_K: float
 
 
 def _interpolate_capacity(
@@ -79,18 +89,75 @@ def _greedy_cooling_count(
         cooling_on = cooled_temperature >= points[0]
         if cooling_on:
             cooling_count += 1
-        temperature = _next_temperature(
-            temperature,
-            interval,
-            cooling_on,
-            points=points,
-            capacities=capacities,
-            durations_s=durations_s,
-            ambient_temperatures_K=ambient_temperatures_K,
-            heat_transfer_UA_W_per_K=heat_transfer_UA_W_per_K,
-            thermal_mass_J_per_K=thermal_mass_J_per_K,
-        )
+            temperature = cooled_temperature
+        else:
+            temperature = _next_temperature(
+                temperature, interval, False, points=points, capacities=capacities,
+                durations_s=durations_s, ambient_temperatures_K=ambient_temperatures_K,
+                heat_transfer_UA_W_per_K=heat_transfer_UA_W_per_K,
+                thermal_mass_J_per_K=thermal_mass_J_per_K,
+            )
     return cooling_count
+
+
+def _select_cheap_intervals(
+    start: int, end: int, cooling_count: int, prices: Sequence[float], durations: Sequence[float]
+) -> set[int]:
+    """Choose the estimated cooling count plus one, ranked by price times duration."""
+    count = min(max(0, end - start), cooling_count + int(cooling_count > 0))
+    ordered = sorted(range(start, end), key=lambda t: (prices[t] * durations[t], t))
+    return set(ordered[:count])
+
+
+def _warm_start_intervals(
+    config: StochasticCoolingConfig,
+    *,
+    points: Sequence[float],
+    capacities: Sequence[float],
+    durations_s: Sequence[float],
+    ambient_temperatures_K: Sequence[float],
+    heat_transfer_UA_W_per_K: float,
+    thermal_mass_J_per_K: float,
+) -> tuple[set[int], list[set[int]]]:
+    """Estimate and select shared first-stage and scenario-specific recourse intervals."""
+    first_stage = config.first_stage_intervals
+    last_witness = len(durations_s) if config.deadline_state is None else config.deadline_state
+    physical = config.physical
+    target = physical.target_temperature_K
+    if config.deadline_state is not None:
+        target += physical.target_temperature_tolerance_K
+    intermediate_target = physical.initial_temperature_K + (
+        sum(durations_s[:first_stage]) / sum(durations_s)
+    ) * (target - physical.initial_temperature_K)
+    dynamics: _ThermalInputs = {
+        "points": points,
+        "capacities": capacities,
+        "durations_s": durations_s,
+        "ambient_temperatures_K": ambient_temperatures_K,
+        "heat_transfer_UA_W_per_K": heat_transfer_UA_W_per_K,
+        "thermal_mass_J_per_K": thermal_mass_J_per_K,
+    }
+
+    count = _greedy_cooling_count(
+        physical.initial_temperature_K, 0, first_stage, intermediate_target, **dynamics
+    )
+    expected_prices = [
+        sum(
+            config.probabilities[s] * config.prices_EUR_per_kWh[s][t]
+            for s in range(len(config.probabilities))
+        )
+        for t in range(first_stage)
+    ]
+    shared = _select_cheap_intervals(0, first_stage, count, expected_prices, durations_s)
+    temperature = physical.initial_temperature_K
+    for interval in range(first_stage):
+        temperature = _next_temperature(temperature, interval, interval in shared, **dynamics)
+
+    recourse = []
+    for prices in config.prices_EUR_per_kWh:
+        count = _greedy_cooling_count(temperature, first_stage, last_witness, target, **dynamics)
+        recourse.append(_select_cheap_intervals(first_stage, last_witness, count, prices, durations_s))
+    return shared, recourse
 
 
 @dataclass
@@ -171,8 +238,9 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         segments: dict[tuple[int, int, int], Variable] = {}
         first_stage = config.first_stage_intervals
         last_witness = n if config.deadline_state is None else config.deadline_state
-        target_temp = physical.target_temperature_K
-        target_temp_upper_bound = target_temp + physical.target_temperature_tolerance_K
+        bound = physical.target_temperature_K
+        if config.deadline_state is not None:
+            bound += physical.target_temperature_tolerance_K
 
         for t in range(n + 1):
             if t <= first_stage:
@@ -225,12 +293,10 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
             problem.addCons(quicksum(witness[s, t] for t in range(last_witness + 1)) == 1)
             for t in range(first_stage + 1, last_witness + 1):
                 selected = witness[s, t]
-                bound = target_temp if config.deadline_state is None else target_temp_upper_bound
-                problem.addCons(temperature[s, t] <= bound + max(0.0, high - bound) * (1 - selected))
-        bound = target_temp if config.deadline_state is None else target_temp_upper_bound
+                problem.addCons(temperature[s, t] <= bound + (high - bound) * (1 - selected))
         for t in range(min(first_stage, last_witness) + 1):
             selected = witness[0, t]
-            problem.addCons(temperature[0, t] <= bound + max(0.0, high - bound) * (1 - selected))
+            problem.addCons(temperature[0, t] <= bound + (high - bound) * (1 - selected))
 
         # Shared intervals need one interpolation and dynamics system; recourse is scenario-specific.
         for t in range(n):
@@ -290,7 +356,7 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         mass = physical.tank_volume_m3 * physical.beer_density_kg_per_m3 * physical.beer_heat_capacity_J_per_kg_K
         problem = model.problem
         solution = problem.createSol()
-        
+
         n = len(durations)
         first_stage = config.first_stage_intervals
         last_witness = n if config.deadline_state is None else config.deadline_state
@@ -299,13 +365,7 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
             if config.deadline_state is None
             else physical.target_temperature_K + physical.target_temperature_tolerance_K
         )
-        total_duration = sum(durations)
-        first_stage_fraction = sum(durations[:first_stage]) / total_duration
-        intermediate_target = physical.initial_temperature_K + first_stage_fraction * (
-            final_target - physical.initial_temperature_K
-        )
-
-        model_arguments = {
+        model_arguments: _ThermalInputs = {
             "points": points,
             "capacities": capacities,
             "durations_s": durations,
@@ -313,55 +373,8 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
             "heat_transfer_UA_W_per_K": physical.heat_transfer_UA_W_per_K,
             "thermal_mass_J_per_K": mass,
         }
-        first_stage_count = _greedy_cooling_count(
-            physical.initial_temperature_K,
-            0,
-            first_stage,
-            intermediate_target,
-            **model_arguments,
-        )
-        first_stage_count = min(first_stage, first_stage_count + int(first_stage_count > 0))
-        expected_prices = [
-            sum(
-                config.probabilities[s] * config.prices_EUR_per_kWh[s][t]
-                for s in range(len(config.probabilities))
-            )
-            for t in range(first_stage)
-        ]
-        first_stage_order = sorted(
-            range(first_stage),
-            key=lambda t: (expected_prices[t] * durations[t], t),
-        )
-        first_stage_cooling = set(first_stage_order[:first_stage_count])
-
-        # All scenarios share the same first-stage action schedule and state path.
-        first_stage_temperature = physical.initial_temperature_K
-        for interval in range(first_stage):
-            first_stage_temperature = _next_temperature(
-                first_stage_temperature,
-                interval,
-                interval in first_stage_cooling,
-                **model_arguments,
-            )
-
+        first_stage_cooling, scenario_cooling = _warm_start_intervals(config, **model_arguments)
         target_stage_end = last_witness
-        scenario_cooling: list[set[int]] = []
-        for scenario in range(len(config.probabilities)):
-            greedy_count = _greedy_cooling_count(
-                first_stage_temperature,
-                first_stage,
-                target_stage_end,
-                final_target,
-                **model_arguments,
-            )
-            stage_length = max(0, target_stage_end - first_stage)
-            selected_count = min(stage_length, greedy_count + int(greedy_count > 0))
-            stage_prices = config.prices_EUR_per_kWh[scenario]
-            stage_order = sorted(
-                range(first_stage, target_stage_end),
-                key=lambda t: (stage_prices[t] * durations[t], t),
-            )
-            scenario_cooling.append(set(stage_order[:selected_count]))
 
         # Create complete scenario trajectories from the selected low-price intervals.
         for scenario in range(len(config.probabilities)):
@@ -431,9 +444,13 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
             problem.freeSol(solution)
             logger.warning("SCIP rejected the price-aware warm start; candidate constraint violations are printed above.")
             return False
+
         stored = bool(problem.addSol(solution))
-        if not stored:
-            logger.info("SCIP did not retain the feasible warm-start trajectory.")
+        if stored:
+            logger.info("SCIP retained the feasible warm-start trajectory.")
+        else:
+            logger.warning("SCIP did not retain the feasible warm-start trajectory.")
+
         return stored
 
     def solve(self, model: SCIPCoolingModel) -> SCIPCoolingResult:
