@@ -22,7 +22,7 @@ class SCIPCoolingModel:
 
     problem: Model
     temperature_K: dict[tuple[int, int], Variable]
-    completed: dict[tuple[int, int], Variable]
+    witness: dict[tuple[int, int], Variable]
     cooling_on: dict[tuple[int, int], Variable]
     capacity_kW: dict[tuple[int, int], Variable]
     power_kW: dict[tuple[int, int], Variable]
@@ -41,13 +41,13 @@ class SCIPCoolingResult:
     relative_gap: float | None
     temperature_K: list[list[float]] | None
     cooling_on: list[list[int]] | None
-    completed: list[list[int]] | None
+    witness_state: list[int] | None
     power_kW: list[list[float]] | None
     warm_start_submitted: bool
 
 
 class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
-    """Build and solve the existing stochastic formulation directly in SCIP."""
+    """Build and solve the stochastic witness formulation directly in SCIP."""
 
     def __init__(
         self,
@@ -62,6 +62,8 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
             raise ValueError("Solver time limit must be finite and positive.")
         if not math.isfinite(relative_gap) or not 0 <= relative_gap <= 1:
             raise ValueError("Relative gap must be finite and between zero and one.")
+        if any(not math.isfinite(price) or price < 0 for prices in config.prices_EUR_per_kWh for price in prices):
+            raise ValueError("Scenario prices must be finite and nonnegative.")
         self.config = config
         self.time_limit_s = time_limit_s
         self.relative_gap = relative_gap
@@ -84,17 +86,21 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
 
         # Create scenario-indexed decision variables.
         temperature: dict[tuple[int, int], Variable] = {}
-        completed: dict[tuple[int, int], Variable] = {}
+        witness: dict[tuple[int, int], Variable] = {}
         cooling: dict[tuple[int, int], Variable] = {}
         capacity: dict[tuple[int, int], Variable] = {}
         power: dict[tuple[int, int], Variable] = {}
         weights: dict[tuple[int, int, int], Variable] = {}
         segments: dict[tuple[int, int, int], Variable] = {}
+        last_witness = n if config.deadline_state is None else config.deadline_state
+        target_temp = physical.target_temperature_K
+        target_temp_upper_bound = target_temp + physical.target_temperature_tolerance_K
 
         for s in range(scenario_count):
             for t in range(n + 1):
                 temperature[s, t] = problem.addVar(f"T_{s}_{t}", lb=low, ub=high)
-                completed[s, t] = problem.addVar(f"done_{s}_{t}", vtype="B")
+            for t in range(last_witness + 1):
+                witness[s, t] = problem.addVar(f"witness_{s}_{t}", vtype="B")
             for t in range(n):
                 cooling[s, t] = problem.addVar(f"on_{s}_{t}", vtype="B")
                 capacity[s, t] = problem.addVar(f"capacity_{s}_{t}", lb=qmin, ub=qmax)
@@ -105,25 +111,25 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                     for j in range(len(points) - 1):
                         segments[s, t, j] = problem.addVar(f"segment_{s}_{t}_{j}", vtype="B")
 
-        # Apply state, completion, and thermal constraints to each scenario.
+        # Select one state that witnesses the applicable target requirement.
         for s in range(scenario_count):
             problem.addCons(temperature[s, 0] == physical.initial_temperature_K)
-            for t in range(n + 1):
-                temp, done = temperature[s, t], completed[s, t]
-                if config.deadline_state is None:
-                    problem.addCons(done == 0)
-                else:
-                    target = physical.target_temperature_K
-                    upper = target + physical.target_temperature_tolerance_K
-                    problem.addCons(temp <= high + (upper - high) * done)
-                    problem.addCons(temp >= upper - (upper - target) * done)
+            problem.addCons(quicksum(witness[s, t] for t in range(last_witness + 1)) == 1)
+            for t in range(last_witness + 1):
+                selected = witness[s, t]
+                bound = target_temp if config.deadline_state is None else target_temp_upper_bound
+                problem.addCons(temperature[s, t] <= bound + max(0.0, high - bound) * (1 - selected))
+                if config.deadline_state is not None:
+                    problem.addCons(temperature[s, t] >= target_temp - (target_temp - low) * (1 - selected))
             for t in range(n):
-                temp, done = temperature[s, t], completed[s, t]
+                temp = temperature[s, t]
                 action, q, v = cooling[s, t], capacity[s, t], power[s, t]
                 lambdas = [weights[s, t, j] for j in range(len(points))]
                 problem.addCons(quicksum(lambdas) == 1)
                 problem.addCons(temp == quicksum(points[j] * lambdas[j] for j in range(len(points))))
                 problem.addCons(q == quicksum(capacities[j] * lambdas[j] for j in range(len(points))))
+
+                # Enforce piecewise linear representation of the cooling capacity.
                 if physical.piecewise_representation == "SOS2":
                     problem.addConsSOS2(lambdas, weights=points)
                 else:
@@ -142,30 +148,14 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                 problem.addCons(v >= qmin * action)
                 problem.addCons(v <= q - qmin * (1 - action))
                 problem.addCons(v >= q - qmax * (1 - action))
-                problem.addCons(action <= 1 - done)
-                problem.addCons(completed[s, t + 1] >= done)
                 duration = physical.interval_durations_s[t]
                 delta = temperature[s, t + 1] - temp
-                residual = delta - duration / mass * (
+                problem.addCons(delta == duration / mass * (
                     physical.heat_transfer_UA_W_per_K * (ambient[t] - temp) - 1000 * v
-                )
-
-                # Relax the heat balance after completion; otherwise enforce the thermal model.
-                bound = high - low + duration / mass * (
-                    physical.heat_transfer_UA_W_per_K * max(abs(ambient[t] - low), abs(ambient[t] - high))
-                    + 1000 * qmax
-                )
-                problem.addCons(residual <= bound * done)
-                problem.addCons(residual >= -bound * done)
-                problem.addCons(delta <= (high - low) * (1 - done))
-                problem.addCons(delta >= -(high - low) * (1 - done))
+                ))
                 if s and t < config.first_stage_intervals:
                     # First-stage decisions must be identical across scenarios.
                     problem.addCons(action == cooling[0, t])
-            if config.deadline_state is None:
-                problem.addCons(temperature[s, n] <= physical.target_temperature_K)
-            else:
-                problem.addCons(completed[s, config.deadline_state] == 1)
 
         # Minimize expected energy cost across scenarios.
         problem.setObjective(quicksum(
@@ -176,7 +166,7 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         problem.setRealParam("limits/gap", self.relative_gap)
         if self.time_limit_s is not None:
             problem.setRealParam("limits/time", self.time_limit_s)
-        return SCIPCoolingModel(problem, temperature, completed, cooling, capacity, power, weights, segments)
+        return SCIPCoolingModel(problem, temperature, witness, cooling, capacity, power, weights, segments)
 
     def add_heuristic_start(self, model: SCIPCoolingModel) -> bool:
         """Submit a greedy full trajectory only after SCIP verifies feasibility."""
@@ -189,17 +179,26 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         problem = model.problem
         solution = problem.createSol()
         n = len(physical.interval_durations_s)
+        last_witness = n if config.deadline_state is None else config.deadline_state
+        target = physical.target_temperature_K
+        upper = target + physical.target_temperature_tolerance_K
 
         # Build a greedy trajectory independently for each scenario.
         for s in range(len(config.probabilities)):
             temp = physical.initial_temperature_K
-            upper = physical.target_temperature_K + physical.target_temperature_tolerance_K
-            done = config.deadline_state is not None and temp <= upper
+            witness_found = False
             for t in range(n):
                 if not points[0] <= temp <= points[-1]:
                     problem.freeSol(solution)
                     logger.info("Greedy warm-start trajectory exceeded the temperature bounds.")
                     return False
+
+                eligible = temp <= (target if config.deadline_state is None else upper)
+                if config.deadline_state is not None:
+                    eligible = eligible and temp >= target
+                if t <= last_witness and eligible and not witness_found:
+                    problem.setSolVal(solution, model.witness[s, t], 1)
+                    witness_found = True
 
                 # Interpolate cooling capacity between adjacent temperature breakpoints.
                 j = min(max(bisect_right(points, temp) - 1, 0), len(points) - 2)
@@ -208,11 +207,10 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                 duration = physical.interval_durations_s[t]
                 off_temp = temp + ( duration / mass ) * physical.heat_transfer_UA_W_per_K * (ambient[t] - temp)
                 on_temp = off_temp - ( duration / mass ) * 1000 * q
-                minimum = physical.target_temperature_K if config.deadline_state is not None else points[0]
-                action = int(not done and on_temp >= minimum)
-                next_temp = temp if done else (on_temp if action else off_temp)
+                minimum = target if config.deadline_state is not None and not witness_found else points[0]
+                action = int(on_temp >= minimum and (not witness_found or off_temp > points[-1]))
+                next_temp = on_temp if action else off_temp
                 problem.setSolVal(solution, model.temperature_K[s, t], temp)
-                problem.setSolVal(solution, model.completed[s, t], int(done))
                 problem.setSolVal(solution, model.cooling_on[s, t], action)
                 problem.setSolVal(solution, model.capacity_kW[s, t], q)
                 problem.setSolVal(solution, model.power_kW[s, t], action * q)
@@ -221,9 +219,13 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                 if model.segments:
                     problem.setSolVal(solution, model.segments[s, t, j], 1)
                 temp = next_temp
-                done = done or (config.deadline_state is not None and temp <= upper)
             problem.setSolVal(solution, model.temperature_K[s, n], temp)
-            problem.setSolVal(solution, model.completed[s, n], int(done))
+            if n <= last_witness and not witness_found:
+                eligible = temp <= (target if config.deadline_state is None else upper)
+                if config.deadline_state is not None:
+                    eligible = eligible and temp >= target
+                if eligible:
+                    problem.setSolVal(solution, model.witness[s, n], 1)
 
         # SCIP accepts the start only if it satisfies the complete model.
         if not problem.checkSol(solution, printreason=False, completely=True, original=True):
@@ -264,9 +266,13 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         scenarios = range(len(self.config.probabilities))
         temperatures = [[problem.getSolVal(solution, model.temperature_K[s, t]) for t in range(n + 1)] for s in scenarios]
         actions = [[round(problem.getSolVal(solution, model.cooling_on[s, t])) for t in range(n)] for s in scenarios]
-        completions = [[round(problem.getSolVal(solution, model.completed[s, t])) for t in range(n + 1)] for s in scenarios]
+        last_witness = n if self.config.deadline_state is None else self.config.deadline_state
+        witnesses = [
+            next(t for t in range(last_witness + 1) if problem.getSolVal(solution, model.witness[s, t]) > 0.5)
+            for s in scenarios
+        ]
         powers = [[problem.getSolVal(solution, model.power_kW[s, t]) for t in range(n)] for s in scenarios]
         return SCIPCoolingResult(
             status, True, problem.getSolObjVal(solution), dual_bound if valid_bound else None,
-            gap if valid_gap else None, temperatures, actions, completions, powers, warm_start,
+            gap if valid_gap else None, temperatures, actions, witnesses, powers, warm_start,
         )
