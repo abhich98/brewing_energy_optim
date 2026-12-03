@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from bisect import bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pyscipopt import Model, Variable, quicksum
@@ -16,9 +17,85 @@ from .stochastic_cooling_milp import StochasticCoolingConfig
 logger = logging.getLogger(__name__)
 
 
+def _interpolate_capacity(
+    temperature: float, points: Sequence[float], capacities: Sequence[float]
+) -> tuple[int, float, float]:
+    """Return the active breakpoint segment, interpolation fraction, and capacity."""
+    segment = min(max(bisect_right(points, temperature) - 1, 0), len(points) - 2)
+    fraction = (temperature - points[segment]) / (points[segment + 1] - points[segment])
+    capacity = capacities[segment] + fraction * (capacities[segment + 1] - capacities[segment])
+    return segment, fraction, capacity
+
+
+def _next_temperature(
+    temperature: float,
+    interval: int,
+    cooling_on: bool,
+    *,
+    points: Sequence[float],
+    capacities: Sequence[float],
+    durations_s: Sequence[float],
+    ambient_temperatures_K: Sequence[float],
+    heat_transfer_UA_W_per_K: float,
+    thermal_mass_J_per_K: float,
+) -> float:
+    """Simulate one full-capacity cooling decision."""
+    _, _, capacity_kW = _interpolate_capacity(temperature, points, capacities)
+    heat_flow_W = heat_transfer_UA_W_per_K * (ambient_temperatures_K[interval] - temperature)
+    cooling_power_W = 1000 * capacity_kW if cooling_on else 0.0
+    return temperature + durations_s[interval] / thermal_mass_J_per_K * (heat_flow_W - cooling_power_W)
+
+
+def _greedy_cooling_count(
+    initial_temperature: float,
+    start_interval: int,
+    end_interval: int,
+    target_temperature: float,
+    *,
+    points: Sequence[float],
+    capacities: Sequence[float],
+    durations_s: Sequence[float],
+    ambient_temperatures_K: Sequence[float],
+    heat_transfer_UA_W_per_K: float,
+    thermal_mass_J_per_K: float,
+) -> int:
+    """Count greedy cooling intervals needed to reach a stage target."""
+    temperature = initial_temperature
+    cooling_count = 0
+    for interval in range(start_interval, end_interval):
+        if temperature <= target_temperature:
+            break
+        cooled_temperature = _next_temperature(
+            temperature,
+            interval,
+            True,
+            points=points,
+            capacities=capacities,
+            durations_s=durations_s,
+            ambient_temperatures_K=ambient_temperatures_K,
+            heat_transfer_UA_W_per_K=heat_transfer_UA_W_per_K,
+            thermal_mass_J_per_K=thermal_mass_J_per_K,
+        )
+        cooling_on = cooled_temperature >= points[0]
+        if cooling_on:
+            cooling_count += 1
+        temperature = _next_temperature(
+            temperature,
+            interval,
+            cooling_on,
+            points=points,
+            capacities=capacities,
+            durations_s=durations_s,
+            ambient_temperatures_K=ambient_temperatures_K,
+            heat_transfer_UA_W_per_K=heat_transfer_UA_W_per_K,
+            thermal_mass_J_per_K=thermal_mass_J_per_K,
+        )
+    return cooling_count
+
+
 @dataclass
 class SCIPCoolingModel:
-    """SCIP problem and its scenario-indexed variables."""
+    """SCIP problem and scenario/time variable maps, including shared-variable aliases."""
 
     problem: Model
     temperature_K: dict[tuple[int, int], Variable]
@@ -84,7 +161,7 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         problem = Model("stochastic_cooling")
         problem.hideOutput()
 
-        # Create scenario-indexed decision variables.
+        # Alias shared-stage variables by scenario while creating only one SCIP variable.
         temperature: dict[tuple[int, int], Variable] = {}
         witness: dict[tuple[int, int], Variable] = {}
         cooling: dict[tuple[int, int], Variable] = {}
@@ -92,36 +169,73 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         power: dict[tuple[int, int], Variable] = {}
         weights: dict[tuple[int, int, int], Variable] = {}
         segments: dict[tuple[int, int, int], Variable] = {}
+        first_stage = config.first_stage_intervals
         last_witness = n if config.deadline_state is None else config.deadline_state
         target_temp = physical.target_temperature_K
         target_temp_upper_bound = target_temp + physical.target_temperature_tolerance_K
 
-        for s in range(scenario_count):
-            for t in range(n + 1):
-                temperature[s, t] = problem.addVar(f"T_{s}_{t}", lb=low, ub=high)
-            for t in range(last_witness + 1):
-                witness[s, t] = problem.addVar(f"witness_{s}_{t}", vtype="B")
-            for t in range(n):
-                cooling[s, t] = problem.addVar(f"on_{s}_{t}", vtype="B")
-                capacity[s, t] = problem.addVar(f"capacity_{s}_{t}", lb=qmin, ub=qmax)
-                power[s, t] = problem.addVar(f"power_{s}_{t}", lb=0, ub=qmax)
-                for j in range(len(points)):
-                    weights[s, t, j] = problem.addVar(f"lambda_{s}_{t}_{j}", lb=0, ub=1)
-                if physical.piecewise_representation == "CC":
-                    for j in range(len(points) - 1):
-                        segments[s, t, j] = problem.addVar(f"segment_{s}_{t}_{j}", vtype="B")
+        for t in range(n + 1):
+            if t <= first_stage:
+                shared_temperature = problem.addVar(f"T_shared_{t}", lb=low, ub=high)
+                for s in range(scenario_count):
+                    temperature[s, t] = shared_temperature
+            else:
+                for s in range(scenario_count):
+                    temperature[s, t] = problem.addVar(f"T_{s}_{t}", lb=low, ub=high)
 
-        # Select one state that witnesses the applicable target requirement.
+        for t in range(last_witness + 1):
+            if t <= first_stage:
+                shared_witness = problem.addVar(f"witness_shared_{t}", vtype="B")
+                for s in range(scenario_count):
+                    witness[s, t] = shared_witness
+            else:
+                for s in range(scenario_count):
+                    witness[s, t] = problem.addVar(f"witness_{s}_{t}", vtype="B")
+
+        for t in range(n):
+            scenario_indices = range(1) if t < first_stage else range(scenario_count)
+            for s in scenario_indices:
+                suffix = f"shared_{t}" if t < first_stage else f"{s}_{t}"
+                action = problem.addVar(f"on_{suffix}", vtype="B")
+                capacity_var = problem.addVar(f"capacity_{suffix}", lb=qmin, ub=qmax)
+                power_var = problem.addVar(f"power_{suffix}", lb=0, ub=qmax)
+                interval_weights = [
+                    problem.addVar(f"lambda_{suffix}_{j}", lb=0, ub=1)
+                    for j in range(len(points))
+                ]
+                interval_segments = []
+                if physical.piecewise_representation == "CC":
+                    interval_segments = [
+                        problem.addVar(f"segment_{suffix}_{j}", vtype="B")
+                        for j in range(len(points) - 1)
+                    ]
+                aliases = range(scenario_count) if t < first_stage else (s,)
+                for scenario in aliases:
+                    cooling[scenario, t] = action
+                    capacity[scenario, t] = capacity_var
+                    power[scenario, t] = power_var
+                    for j, weight in enumerate(interval_weights):
+                        weights[scenario, t, j] = weight
+                    for j, segment in enumerate(interval_segments):
+                        segments[scenario, t, j] = segment
+
+        # One initial state and one set of witness conditions per scenario.
+        problem.addCons(temperature[0, 0] == physical.initial_temperature_K)
         for s in range(scenario_count):
-            problem.addCons(temperature[s, 0] == physical.initial_temperature_K)
             problem.addCons(quicksum(witness[s, t] for t in range(last_witness + 1)) == 1)
-            for t in range(last_witness + 1):
+            for t in range(first_stage + 1, last_witness + 1):
                 selected = witness[s, t]
                 bound = target_temp if config.deadline_state is None else target_temp_upper_bound
                 problem.addCons(temperature[s, t] <= bound + max(0.0, high - bound) * (1 - selected))
-                if config.deadline_state is not None:
-                    problem.addCons(temperature[s, t] >= target_temp - (target_temp - low) * (1 - selected))
-            for t in range(n):
+        bound = target_temp if config.deadline_state is None else target_temp_upper_bound
+        for t in range(min(first_stage, last_witness) + 1):
+            selected = witness[0, t]
+            problem.addCons(temperature[0, t] <= bound + max(0.0, high - bound) * (1 - selected))
+
+        # Shared intervals need one interpolation and dynamics system; recourse is scenario-specific.
+        for t in range(n):
+            scenario_indices = range(1) if t < first_stage else range(scenario_count)
+            for s in scenario_indices:
                 temp = temperature[s, t]
                 action, q, v = cooling[s, t], capacity[s, t], power[s, t]
                 lambdas = [weights[s, t, j] for j in range(len(points))]
@@ -153,9 +267,6 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                 problem.addCons(delta == duration / mass * (
                     physical.heat_transfer_UA_W_per_K * (ambient[t] - temp) - 1000 * v
                 ))
-                if s and t < config.first_stage_intervals:
-                    # First-stage decisions must be identical across scenarios.
-                    problem.addCons(action == cooling[0, t])
 
         # Minimize expected energy cost across scenarios.
         problem.setObjective(quicksum(
@@ -169,68 +280,156 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         return SCIPCoolingModel(problem, temperature, witness, cooling, capacity, power, weights, segments)
 
     def add_heuristic_start(self, model: SCIPCoolingModel) -> bool:
-        """Submit a greedy full trajectory only after SCIP verifies feasibility."""
+        """Submit a price-aware two-stage trajectory after SCIP verifies feasibility."""
         config = self.config
         physical = config.physical
         points = physical.temperature_breakpoints_K
         capacities = [cooling_capacity_W(point) / 1000 for point in points]
         ambient = physical.ambient_temperatures_K or [0.0] * len(physical.interval_durations_s)
+        durations = physical.interval_durations_s
         mass = physical.tank_volume_m3 * physical.beer_density_kg_per_m3 * physical.beer_heat_capacity_J_per_kg_K
         problem = model.problem
         solution = problem.createSol()
-        n = len(physical.interval_durations_s)
+        
+        n = len(durations)
+        first_stage = config.first_stage_intervals
         last_witness = n if config.deadline_state is None else config.deadline_state
-        target = physical.target_temperature_K
-        upper = target + physical.target_temperature_tolerance_K
+        final_target = (
+            physical.target_temperature_K
+            if config.deadline_state is None
+            else physical.target_temperature_K + physical.target_temperature_tolerance_K
+        )
+        total_duration = sum(durations)
+        first_stage_fraction = sum(durations[:first_stage]) / total_duration
+        intermediate_target = physical.initial_temperature_K + first_stage_fraction * (
+            final_target - physical.initial_temperature_K
+        )
 
-        # Build a greedy trajectory independently for each scenario.
-        for s in range(len(config.probabilities)):
-            temp = physical.initial_temperature_K
-            witness_found = False
-            for t in range(n):
-                if not points[0] <= temp <= points[-1]:
-                    problem.freeSol(solution)
-                    logger.info("Greedy warm-start trajectory exceeded the temperature bounds.")
-                    return False
+        model_arguments = {
+            "points": points,
+            "capacities": capacities,
+            "durations_s": durations,
+            "ambient_temperatures_K": ambient,
+            "heat_transfer_UA_W_per_K": physical.heat_transfer_UA_W_per_K,
+            "thermal_mass_J_per_K": mass,
+        }
+        first_stage_count = _greedy_cooling_count(
+            physical.initial_temperature_K,
+            0,
+            first_stage,
+            intermediate_target,
+            **model_arguments,
+        )
+        first_stage_count = min(first_stage, first_stage_count + int(first_stage_count > 0))
+        expected_prices = [
+            sum(
+                config.probabilities[s] * config.prices_EUR_per_kWh[s][t]
+                for s in range(len(config.probabilities))
+            )
+            for t in range(first_stage)
+        ]
+        first_stage_order = sorted(
+            range(first_stage),
+            key=lambda t: (expected_prices[t] * durations[t], t),
+        )
+        first_stage_cooling = set(first_stage_order[:first_stage_count])
 
-                eligible = temp <= (target if config.deadline_state is None else upper)
-                if config.deadline_state is not None:
-                    eligible = eligible and temp >= target
-                if t <= last_witness and eligible and not witness_found:
-                    problem.setSolVal(solution, model.witness[s, t], 1)
-                    witness_found = True
+        # All scenarios share the same first-stage action schedule and state path.
+        first_stage_temperature = physical.initial_temperature_K
+        for interval in range(first_stage):
+            first_stage_temperature = _next_temperature(
+                first_stage_temperature,
+                interval,
+                interval in first_stage_cooling,
+                **model_arguments,
+            )
 
-                # Interpolate cooling capacity between adjacent temperature breakpoints.
-                j = min(max(bisect_right(points, temp) - 1, 0), len(points) - 2)
-                fraction = (temp - points[j]) / (points[j + 1] - points[j])
-                q = capacities[j] + fraction * (capacities[j + 1] - capacities[j])
-                duration = physical.interval_durations_s[t]
-                off_temp = temp + ( duration / mass ) * physical.heat_transfer_UA_W_per_K * (ambient[t] - temp)
-                on_temp = off_temp - ( duration / mass ) * 1000 * q
-                minimum = target if config.deadline_state is not None and not witness_found else points[0]
-                action = int(on_temp >= minimum and (not witness_found or off_temp > points[-1]))
-                next_temp = on_temp if action else off_temp
-                problem.setSolVal(solution, model.temperature_K[s, t], temp)
-                problem.setSolVal(solution, model.cooling_on[s, t], action)
-                problem.setSolVal(solution, model.capacity_kW[s, t], q)
-                problem.setSolVal(solution, model.power_kW[s, t], action * q)
-                problem.setSolVal(solution, model.weights[s, t, j], 1 - fraction)
-                problem.setSolVal(solution, model.weights[s, t, j + 1], fraction)
+        target_stage_end = last_witness
+        scenario_cooling: list[set[int]] = []
+        for scenario in range(len(config.probabilities)):
+            greedy_count = _greedy_cooling_count(
+                first_stage_temperature,
+                first_stage,
+                target_stage_end,
+                final_target,
+                **model_arguments,
+            )
+            stage_length = max(0, target_stage_end - first_stage)
+            selected_count = min(stage_length, greedy_count + int(greedy_count > 0))
+            stage_prices = config.prices_EUR_per_kWh[scenario]
+            stage_order = sorted(
+                range(first_stage, target_stage_end),
+                key=lambda t: (stage_prices[t] * durations[t], t),
+            )
+            scenario_cooling.append(set(stage_order[:selected_count]))
+
+        # Create complete scenario trajectories from the selected low-price intervals.
+        for scenario in range(len(config.probabilities)):
+            temperature = physical.initial_temperature_K
+            scenario_intervals = scenario_cooling[scenario]
+            for interval in range(n):
+                segment, fraction, capacity = _interpolate_capacity(temperature, points, capacities)
+                cooling_on = interval in first_stage_cooling if interval < first_stage else interval in scenario_intervals
+
+                if interval >= target_stage_end:
+                    off_temperature = _next_temperature(
+                        temperature, interval, False, **model_arguments
+                    )
+                    on_temperature = _next_temperature(
+                        temperature, interval, True, **model_arguments
+                    )
+                    cooling_on = off_temperature > points[-1] and on_temperature >= points[0]
+
+                problem.setSolVal(solution, model.temperature_K[scenario, interval], temperature)
+                problem.setSolVal(solution, model.cooling_on[scenario, interval], int(cooling_on))
+                problem.setSolVal(solution, model.capacity_kW[scenario, interval], capacity)
+                problem.setSolVal(
+                    solution,
+                    model.power_kW[scenario, interval],
+                    capacity if cooling_on else 0.0,
+                )
+                for point_index in range(len(points)):
+                    problem.setSolVal(solution, model.weights[scenario, interval, point_index], 0.0)
+                problem.setSolVal(solution, model.weights[scenario, interval, segment], 1 - fraction)
+                problem.setSolVal(solution, model.weights[scenario, interval, segment + 1], fraction)
                 if model.segments:
-                    problem.setSolVal(solution, model.segments[s, t, j], 1)
-                temp = next_temp
-            problem.setSolVal(solution, model.temperature_K[s, n], temp)
-            if n <= last_witness and not witness_found:
-                eligible = temp <= (target if config.deadline_state is None else upper)
-                if config.deadline_state is not None:
-                    eligible = eligible and temp >= target
-                if eligible:
-                    problem.setSolVal(solution, model.witness[s, n], 1)
+                    for segment_index in range(len(points) - 1):
+                        problem.setSolVal(
+                            solution, model.segments[scenario, interval, segment_index], 0.0
+                        )
+                    problem.setSolVal(solution, model.segments[scenario, interval, segment], 1.0)
+
+                temperature = _next_temperature(
+                    temperature, interval, cooling_on, **model_arguments
+                )
+            problem.setSolVal(solution, model.temperature_K[scenario, n], temperature)
+
+            witness_temperatures = [
+                problem.getSolVal(solution, model.temperature_K[scenario, state])
+                for state in range(last_witness + 1)
+            ]
+            qualifying_states = [
+                state for state, value in enumerate(witness_temperatures) if value <= final_target
+            ]
+            witness_state = (
+                qualifying_states[0]
+                if qualifying_states
+                else min(range(last_witness + 1), key=witness_temperatures.__getitem__)
+            )
+            for state in range(last_witness + 1):
+                problem.setSolVal(
+                    solution, model.witness[scenario, state], float(state == witness_state)
+                )
 
         # SCIP accepts the start only if it satisfies the complete model.
-        if not problem.checkSol(solution, printreason=False, completely=True, original=True):
+        problem.hideOutput(quiet=False)
+        try:
+            feasible = problem.checkSol(solution, printreason=True, completely=True, original=True)
+        finally:
+            problem.hideOutput()
+        if not feasible:
             problem.freeSol(solution)
-            logger.info("Greedy warm-start trajectory is infeasible; solving without it.")
+            logger.warning("SCIP rejected the price-aware warm start; candidate constraint violations are printed above.")
             return False
         stored = bool(problem.addSol(solution))
         if not stored:
@@ -272,6 +471,7 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
             for s in scenarios
         ]
         powers = [[problem.getSolVal(solution, model.power_kW[s, t]) for t in range(n)] for s in scenarios]
+
         return SCIPCoolingResult(
             status, True, problem.getSolObjVal(solution), dual_bound if valid_bound else None,
             gap if valid_gap else None, temperatures, actions, witnesses, powers, warm_start,
