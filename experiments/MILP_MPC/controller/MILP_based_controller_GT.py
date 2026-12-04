@@ -19,14 +19,15 @@ from pyomo.opt import TerminationCondition
 from stable_baselines3.common.base_class import BasePolicy
 from stable_baselines3.common.vec_env import VecEnv
 
-from model.cooling_milp import CoolingConfig, build_model, solve_model
+from controller.price_data import interval_endpoint_prices, load_episode_prices, publish_realized_prices
+from cooling_model.milp import CoolingConfig, build_model, solve_model
 
 log = get_logger().getChild(__name__)
 
 
 def sample_temperature_breakpoints(
-    temperature_initial_K: float,
-    temperature_target_K: float,
+    initial_temperature_K: float,
+    target_temperature_K: float,
     max_resolution_K: float,
 ) -> list[float]:
     """Create evenly spaced breakpoints from target to initial temperature.
@@ -34,19 +35,19 @@ def sample_temperature_breakpoints(
     The number of intervals is rounded up so no interval exceeds the requested
     maximum resolution, and both endpoint temperatures are always included.
     """
-    values = (temperature_initial_K, temperature_target_K, max_resolution_K)
+    values = (initial_temperature_K, target_temperature_K, max_resolution_K)
     if not all(isfinite(value) for value in values):
         raise ValueError("Breakpoint temperatures and resolution must be finite.")
-    if temperature_initial_K <= temperature_target_K:
+    if initial_temperature_K <= target_temperature_K:
         raise ValueError("Initial temperature must be above the target temperature.")
     if max_resolution_K <= 0:
         raise ValueError("Maximum breakpoint resolution must be positive.")
 
     interval_count = ceil(
-        (temperature_initial_K - temperature_target_K) / max_resolution_K
+        (initial_temperature_K - target_temperature_K) / max_resolution_K
     )
     return np.linspace(
-        temperature_target_K, temperature_initial_K, interval_count + 1
+        target_temperature_K, initial_temperature_K, interval_count + 1
     ).tolist()
 
 
@@ -91,6 +92,7 @@ class MILPController(RuleBased):
         max_mpc_step_time: float = 3600,
         target_temperature_offset_K: float,
         cooling_milp: Mapping[str, Any],
+        price_file: str,
         reoptimization_interval_steps: int = 2,
         temperature_deviation_threshold_K: float = 0.2,
         solver_time_limit_s: float = 300,
@@ -177,9 +179,7 @@ class MILPController(RuleBased):
             raise ValueError("The simulation start must align with the FMU sampling time.")
         self.scenario_time_begin: datetime = start
 
-        self.prices_EUR_per_kWh = np.asarray(env.get_attr("prices_EUR_per_kWh")[0], dtype=float)
-        if len(self.prices_EUR_per_kWh) != self.episode_env_steps + 1:
-            raise ValueError("Prices must cover every FMU timestamp through the deadline.")
+        self.prices_EUR_per_kWh = load_episode_prices(env, price_file)
         self.action = 0.0
         self.metadata: dict[str, Any] = {}
         self._last_optimization_step: int | None = None
@@ -193,6 +193,7 @@ class MILPController(RuleBased):
     def control_rules(self, observation: np.ndarray) -> np.ndarray:
         """Reuse the previous plan unless its age or prediction error triggers a solve."""
         step = self.env.get_attr("n_steps")[0]
+        publish_realized_prices(self.env, self.prices_EUR_per_kWh, step)
 
         if self._last_control_step is not None and step < self._last_control_step:
             self._last_optimization_step = None
@@ -274,17 +275,9 @@ class MILPController(RuleBased):
             self.env_sampling_time_s,
         )
         # Match the environment's price-at-the-end-of-each-five-minute-step convention.
-        prices_EUR_per_kWh = []
-        interval_start_step = step
-        for interval_end_step in interval_end_steps:
-            prices_EUR_per_kWh.append(
-                float(np.mean(
-                    self.prices_EUR_per_kWh[
-                        interval_start_step + 1 : interval_end_step + 1
-                    ]
-                ))
-            )
-            interval_start_step = interval_end_step
+        prices_EUR_per_kWh = interval_endpoint_prices(
+            self.prices_EUR_per_kWh, step, interval_end_steps
+        )
 
         optim_target_temperature_K = (
             self.target_temperature_K + self.target_temperature_offset_K
@@ -298,11 +291,11 @@ class MILPController(RuleBased):
             temperature_K, min(ambient_temperature_K, self.max_temperature_K)
         )
         config = CoolingConfig(
-            temperature_initial_K=temperature_K,
-            temperature_target_K=optim_target_temperature_K,
+            initial_temperature_K=temperature_K,
+            target_temperature_K=optim_target_temperature_K,
             temperature_breakpoints_K=sample_temperature_breakpoints(
-                temperature_initial_K=breakpoint_upper_K,
-                temperature_target_K=optim_target_temperature_K,
+                initial_temperature_K=breakpoint_upper_K,
+                target_temperature_K=optim_target_temperature_K,
                 max_resolution_K=max_temperature_breakpoints_res_K,
             ),
             prices_EUR_per_kWh=prices_EUR_per_kWh,

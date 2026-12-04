@@ -19,12 +19,16 @@ from controller.MILP_based_controller_GT import (
     build_clock_hour_intervals,
     sample_temperature_breakpoints,
 )
+from controller.price_data import (
+    load_episode_prices,
+    load_hourly_prices,
+    publish_realized_prices,
+)
 from cooling_model.milp import CoolingConfig
 from cooling_model.stochastic_milp import StochasticCoolingConfig
 from cooling_model.stochastic_milp_scip import SCIPStochasticCoolingOptimizer
 from forecasting import LOCAL_TZ
 from forecasting.simulator import price_scenarios, published_until
-from forecasting.features import get_local_origin
 
 logger = get_logger().getChild(__name__)
 
@@ -71,14 +75,13 @@ class StochasticCoolingController(RuleBased):
         *,
         cooling_milp: Mapping[str, Any],
         price_scenario_simulator: Mapping[str, Any],
+        price_file: str,
 
         interval_duration_s: float = 3600,
-        horizon_intervals: float = 72,
-        first_stage_intervals: int = 24,
         # Replanning triggers use elapsed FMU steps and predicted temperature deviation.
         reoptimization_after: float = 1,
         temperature_deviation_threshold_K: float = 0.2,
-        target_temperature_offset_K: float = -1.0,
+        target_temperature_offset_K: float = 1.0,
         solver_time_limit_s: float = 60,
         relative_gap: float = 0.05,
         **kwargs: Any,
@@ -87,27 +90,23 @@ class StochasticCoolingController(RuleBased):
 
         if env.num_envs != 1:
             raise ValueError("StochasticCoolingController requires exactly one environment.")
-        values = (horizon_intervals, reoptimization_after, solver_time_limit_s)
+        values = (interval_duration_s, reoptimization_after, solver_time_limit_s)
         if not all(isfinite(x) and x > 0 for x in values):
-            raise ValueError("Horizon, reoptimization interval and solver time limit must be finite and positive.")
+            raise ValueError("Interval duration, reoptimization interval and solver time limit must be finite and positive.")
         if not all(isfinite(x) and x >= 0 for x in (temperature_deviation_threshold_K, target_temperature_offset_K)):
             raise ValueError("Temperature deviation and target temperature offset must be finite and nonnegative.")
-        if not isinstance(first_stage_intervals, int) or first_stage_intervals < 1:
-            raise ValueError("first_stage_intervals must be a positive integer.")
         if not isfinite(relative_gap) or not 0 <= relative_gap <= 1:
             raise ValueError("relative_gap must be between zero and one.")
 
         self.sampling_time = float(env.get_attr("sampling_time")[0])
-        horizon_steps = horizon_intervals * interval_duration_s / self.sampling_time
+        if not isfinite(self.sampling_time) or self.sampling_time <= 0:
+            raise ValueError("FMU sampling time must be finite and positive.")
         reoptimization_steps = reoptimization_after * interval_duration_s / self.sampling_time
-        if (round(horizon_steps) < 1 or round(reoptimization_steps) < 1
-                or not np.isclose(horizon_steps, round(horizon_steps))
-                or not np.isclose(reoptimization_steps, round(reoptimization_steps))):
-            raise ValueError("Horizon and reoptimization interval must align with FMU steps.")
-        self.horizon_steps = int(round(horizon_steps))
+        if round(reoptimization_steps) < 1 or not np.isclose(reoptimization_steps, round(reoptimization_steps)):
+            raise ValueError("Reoptimization interval must align with FMU steps.")
         self.reoptimization_steps = int(round(reoptimization_steps))
 
-        self.first_stage_intervals = first_stage_intervals
+        self.interval_duration_s = interval_duration_s
         self.temperature_deviation_threshold_K = temperature_deviation_threshold_K
         self.target_temperature_offset_K = target_temperature_offset_K
         self.solver_time_limit_s = solver_time_limit_s
@@ -125,9 +124,8 @@ class StochasticCoolingController(RuleBased):
         self.start_time = env.get_attr("scenario_time_begin")[0]
         validate_episode_clock(self.start_time, self.episode_steps, self.sampling_time)
 
-        self.prices = np.asarray(env.get_attr("prices_EUR_per_kWh")[0], dtype=float)
-        if len(self.prices) != self.episode_steps + 1 or not np.isfinite(self.prices).all():
-            raise ValueError("Realized prices must cover the complete FMU episode.")
+        self.hourly_prices = load_hourly_prices(env, price_file)
+        self.prices = load_episode_prices(env, price_file, hourly_prices=self.hourly_prices)
         observations = env.get_attr("state_config")[0].observations
         self.temperature_index = observations.index("storage_temperature")
         self.ambient_index = observations.index("ambient_temp")
@@ -150,17 +148,13 @@ class StochasticCoolingController(RuleBased):
         # predicted temperatures at the plan’s interval boundaries, used to compare against observed temperatures.
         self._plan_temperatures: list[float] = []
 
-
-        self._plan_actions: list[float] = []
-        self._plan_end_steps: list[int] = []
-        self._plan_temperatures: list[float] = []
-
-        self._prices_issue_origin: pd.Timestamp | None = None
-        self._price_scenarios: pd.DataFrame | None = None
-        self._price_scenario_probabilities: pd.DataFrame | None = None
+        # Cached price scenarios and their metadata for the current issue origin
+        self._scenario_issue_origin: pd.Timestamp | None = None
+        self._scenario_prices: pd.DataFrame | None = None
+        self._scenario_probabilities: pd.DataFrame | None = None
         self._scenario_start: pd.Timestamp | None = None
         self._scenario_end: pd.Timestamp | None = None
-        self._refresh_scenario_cache(get_local_origin(pd.Timestamp(self.start_time).date()))
+        self._refresh_scenario_cache(self._issue_origin_for(pd.Timestamp(self.start_time)))
 
     def _issue_origin_for(self, local_time: pd.Timestamp) -> pd.Timestamp:
         """Return the latest 13:00 Europe/Berlin price-scenario issue time."""
@@ -178,72 +172,31 @@ class StochasticCoolingController(RuleBased):
         issue_origin = pd.Timestamp(issue_origin).tz_convert(LOCAL_TZ)
         if issue_origin.hour != 13 or issue_origin.minute or issue_origin.second:
             raise ValueError("Scenario vintages must originate at 13:00 Europe/Berlin.")
-        if issue_origin == self._prices_issue_origin:
+        if issue_origin == self._scenario_issue_origin:
             return False
 
-        scenario_start = published_until(issue_origin)
-        episode_end = pd.Timestamp(self.start_time) + pd.Timedelta(
-            seconds=self.episode_steps * self.sampling_time
+        parameters = dict(self.price_simulator_parameters)
+        parameters["seed"] += issue_origin.date().toordinal()
+        scenarios, probabilities = price_scenarios(
+            None,
+            self.hourly_prices,
+            issue_origin,
+            surcharge_EUR_per_kWh=0,
+            vat_rate=0,
+            price_basis="gross",
+            **parameters,
         )
-        episode_end = episode_end.tz_localize(LOCAL_TZ).tz_convert("UTC").ceil("h")
-        issue_end = pd.Timestamp(
-            issue_origin.date() + timedelta(days=4), tz=LOCAL_TZ
-        ).tz_convert("UTC")
-        scenario_end = min(episode_end, issue_end)
-
-        scenario_names = [
-            f"scenario_{i:03d}"
-            for i in range(self.price_simulator_parameters["n_scenarios"])
-        ]
-        if scenario_end > scenario_start:
-            hourly_index = pd.date_range(scenario_start, scenario_end, freq="h", inclusive="left")
-            episode_start = pd.Timestamp(self.start_time)
-            reference_prices = []
-            for timestamp in hourly_index:
-                local_start = timestamp.tz_convert(LOCAL_TZ).tz_localize(None)
-                step_position = (local_start - episode_start).total_seconds() / self.sampling_time
-                step = round(step_position)
-                if not np.isclose(step_position, step) or not 0 <= step < len(self.prices):
-                    raise ValueError("Scenario reference prices do not cover the issue horizon.")
-                reference_prices.append(float(self.prices[step]))
-
-            reference = pd.DataFrame(
-                {"price_EUR_per_kWh": reference_prices},
-                index=hourly_index,
-            )
-            seed = self.price_simulator_parameters["seed"] + issue_origin.date().toordinal()
-            simulator_parameters = {
-                key: value
-                for key, value in self.price_simulator_parameters.items()
-                if key not in {"seed", "n_scenarios"}
-            }
-            self._scenario_prices, self._scenario_probabilities = price_scenarios(
-                None,
-                reference,
-                issue_origin,
-                n_scenarios=self.price_simulator_parameters["n_scenarios"],
-                seed=seed,
-                surcharge_EUR_per_kWh=0,
-                vat_rate=0,
-                price_basis="gross",
-                **simulator_parameters,
-            )
-        else:
-            self._scenario_prices = pd.DataFrame(columns=scenario_names, dtype=float)
-            count = len(scenario_names)
-            self._scenario_probabilities = pd.DataFrame({
-                "scenario": scenario_names,
-                "probability": np.full(count, 1 / count),
-            })
 
         self._scenario_issue_origin = issue_origin
-        self._scenario_start = scenario_start
-        self._scenario_end = scenario_end
-        logger.info("Cached price scenarios issued at %s through %s", issue_origin, scenario_end)
+        self._scenario_prices = scenarios
+        self._scenario_probabilities = probabilities
+        self._scenario_start = published_until(issue_origin)
+        self._scenario_end = scenarios.index[-1] + pd.Timedelta(hours=1)
+        logger.info("Cached price scenarios issued at %s through %s", issue_origin, self._scenario_end)
         return True
 
-    def _limit_horizon_to_cache(self, step: int, end_step: int) -> int:
-        """Keep the optimization horizon within the active vintage's price coverage."""
+    def _horizon_end_step(self, step: int) -> int:
+        """End the horizon at the active vintage boundary or episode deadline."""
         if self._scenario_end is None:
             raise RuntimeError("Price scenario cache has not been initialized.")
         cache_end_local = self._scenario_end.tz_convert(LOCAL_TZ).tz_localize(None)
@@ -253,7 +206,7 @@ class StochasticCoolingController(RuleBased):
         cache_end_step = round(cache_end_position)
         if not np.isclose(cache_end_position, cache_end_step):
             raise ValueError("Cached scenario coverage does not align with FMU steps.")
-        limited_end = min(end_step, self.episode_steps, cache_end_step)
+        limited_end = min(self.episode_steps, cache_end_step)
         if limited_end <= step:
             raise RuntimeError("No optimization horizon remains within cached price coverage.")
         return limited_end
@@ -261,9 +214,8 @@ class StochasticCoolingController(RuleBased):
     def _scenarios_for_intervals(
         self,
         timestamps: pd.DatetimeIndex,
-        realized_prices: list[float],
-    ) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Combine current published prices with the cached scenario vintage."""
+    ) -> tuple[pd.DataFrame, pd.DataFrame, int]:
+        """Select hourly prices and count intervals before the publication boundary."""
         if (
             self._scenario_prices is None
             or self._scenario_probabilities is None
@@ -273,21 +225,23 @@ class StochasticCoolingController(RuleBased):
             raise RuntimeError("Price scenario cache has not been initialized.")
 
         names = self._scenario_probabilities["scenario"].tolist()
-        rows = []
-        for timestamp, realized_price in zip(timestamps, realized_prices):
-            if timestamp < self._scenario_start:
-                rows.append([realized_price] * len(names))
-            elif timestamp >= self._scenario_end or timestamp not in self._scenario_prices.index:
-                raise ValueError(f"No cached scenario prices cover interval {timestamp}.")
-            else:
-                rows.append(self._scenario_prices.loc[timestamp, names].tolist())
-        scenarios = pd.DataFrame(rows, index=timestamps, columns=names)
-        return scenarios, self._scenario_probabilities.copy()
+        if not timestamps.is_monotonic_increasing or not timestamps.is_unique:
+            raise ValueError("Prediction intervals must have ordered, unique timestamps.")
+        missing = timestamps[~timestamps.isin(self._scenario_prices.index)]
+        if len(missing):
+            raise ValueError(f"No cached scenario prices cover interval {missing[0]}.")
+        first_stage_length = int(timestamps.searchsorted(self._scenario_start))
+        if first_stage_length == 0:
+            raise ValueError("The prediction horizon must start within published prices.")
+        scenarios = self._scenario_prices.loc[timestamps, names].copy()
+        return scenarios, self._scenario_probabilities.copy(), first_stage_length
 
     def control_rules(self, observation: np.ndarray) -> np.ndarray:
         """Check the target and elapsed reoptimization interval at every FMU step."""
 
         step = self.env.get_attr("n_steps")[0]
+        mpc_interval = (self.start_time.minute * 60 + step * self.sampling_time) // self.interval_duration_s
+        publish_realized_prices(self.env, self.prices, step)
 
         # A lower step count indicates a new episode; discard its previous plan.
         if self._last_step is not None and step < self._last_step:
@@ -342,9 +296,9 @@ class StochasticCoolingController(RuleBased):
                     else "no plan"
                 )
                 logger.info(
-                    "Re-optimizing at step %d (interval %d) because: %s",
+                    "Re-optimizing at FMU step %d (interval %d) because: %s",
                     step,
-                    interval,
+                    mpc_interval,
                     reason,
                 )
                 self._last_optimization_step = step
@@ -363,18 +317,11 @@ class StochasticCoolingController(RuleBased):
         """Build scenarios for the remaining horizon and solve the native SCIP model."""
 
         # Align variable-duration control intervals with the remaining FMU run.
-        end_step = self._limit_horizon_to_cache(
-            step,
-            min(step + self.horizon_steps, self.episode_steps),
-        )
+        end_step = self._horizon_end_step(step)
         durations, end_steps = build_clock_hour_intervals(self.start_time, step, end_step, self.sampling_time)
         if not durations:
             raise ValueError("Cannot optimize an empty prediction horizon.")
         starts = [step, *end_steps[:-1]]
-        interval_prices = [
-            float(np.mean(self.prices[start + 1 : end + 1]))
-            for start, end in zip(starts, end_steps)
-        ]
 
         # The environment stores local naive timestamps; convert interval starts
         # to UTC for the provider-shaped hourly scenario table.
@@ -388,9 +335,8 @@ class StochasticCoolingController(RuleBased):
         if not timestamps.is_unique:
             raise ValueError("Prediction intervals must map to unique UTC clock hours.")
 
-        # Published hours are refreshed from actual prices; D+2/D+3 remain
-        # fixed to the cached scenario vintage until the next 13:00 issue.
-        scenarios, probabilities = self._scenarios_for_intervals(timestamps, interval_prices)
+        # Use each interval's hourly price and share decisions through published prices.
+        scenarios, probabilities, first_stage_length = self._scenarios_for_intervals(timestamps)
 
         # Use the intermediate curve before the deadline and the physical
         # target-plus-tolerance requirement for a horizon reaching the deadline.
@@ -423,13 +369,14 @@ class StochasticCoolingController(RuleBased):
             ambient_temperatures_K=[ambient_temperature] * len(durations),
             **parameters,
         )
-        stage_length = min(self.first_stage_intervals, len(durations))
-
+        print("Number of first-stage intervals:", first_stage_length)
+        print("Scenarios start:", scenarios.index.min())
+        print("Scenarios end:", scenarios.index.max())
         config = StochasticCoolingConfig(
             physical=physical,
             prices_EUR_per_kWh=[scenarios[name].tolist() for name in scenarios.columns],
             probabilities=probabilities["probability"].tolist(),
-            first_stage_intervals=stage_length,
+            first_stage_intervals=first_stage_length,
             deadline_state=deadline_state,
         )
 
@@ -465,9 +412,9 @@ class StochasticCoolingController(RuleBased):
 
         # Keep only common first-stage decisions; recourse actions remain
         # predictions and are never applied before the next re-optimization.
-        self._plan_actions = [float(action) for action in result.cooling_on[0][:stage_length]]
-        self._plan_end_steps = end_steps[:stage_length]
-        self._plan_temperatures = result.temperature_K[0][:stage_length + 1]
+        self._plan_actions = [float(action) for action in result.cooling_on[0][:first_stage_length]]
+        self._plan_end_steps = end_steps[:first_stage_length]
+        self._plan_temperatures = result.temperature_K[0][:first_stage_length + 1]
         self.action = self._plan_actions[0]
 
         self.metadata = {

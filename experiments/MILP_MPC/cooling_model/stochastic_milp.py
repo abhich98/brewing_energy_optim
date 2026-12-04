@@ -33,6 +33,7 @@ class StochasticCoolingConfig:
             raise ValueError("Each price scenario must have one probability.")
         if any(len(prices) != n for prices in self.prices_EUR_per_kWh):
             raise ValueError("Every price scenario must cover every interval.")
+
         numbers = [
             *self.probabilities,
             *(price for prices in self.prices_EUR_per_kWh for price in prices),
@@ -47,6 +48,15 @@ class StochasticCoolingConfig:
             self.first_stage_intervals, int
         ) or not 0 <= self.first_stage_intervals <= n:
             raise ValueError("First-stage boundary must be an interval boundary.")
+
+        for scenario, prices in enumerate(self.prices_EUR_per_kWh[1:], start=1):
+            for interval in range(self.first_stage_intervals):
+                if prices[interval] != self.prices_EUR_per_kWh[0][interval]:
+                    raise ValueError(
+                        f"First-stage prices must match across scenarios: "
+                        f"scenario {scenario}, interval {interval}."
+                    )
+
         if self.deadline_state is not None:
             if isinstance(self.deadline_state, bool) or not isinstance(self.deadline_state, int) or not (
                 1 <= self.deadline_state <= n
