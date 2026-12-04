@@ -63,14 +63,6 @@ class SCIPDiagnostics:
                     "cooling_on": model.problem.getSolVal(solution, model.cooling_on[scenario, interval]),
                     "capacity_kW": model.problem.getSolVal(solution, model.capacity_kW[scenario, interval]),
                     "thermal_power_kW": model.problem.getSolVal(solution, model.power_kW[scenario, interval]),
-                    "witness_start": (
-                        model.problem.getSolVal(solution, model.witness[scenario, interval])
-                        if (scenario, interval) in model.witness else None
-                    ),
-                    "witness_end": (
-                        model.problem.getSolVal(solution, model.witness[scenario, interval + 1])
-                        if (scenario, interval + 1) in model.witness else None
-                    ),
                 }
                 for point in range(len(self.config.physical.temperature_breakpoints_K)):
                     row[f"weight_{point}"] = model.problem.getSolVal(

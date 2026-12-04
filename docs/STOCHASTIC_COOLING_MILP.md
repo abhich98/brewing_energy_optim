@@ -200,6 +200,15 @@ term.
 
 ## Intermediate target and deadline threshold
 
+> **Current native SCIP model:** the witness binaries and big-M constraints
+> described below have been removed. Because temperature only falls under
+> cooling (small ambient gain), each scenario instead has the single bound
+> $T_{s,W}\le A$ (intermediate, $W=N$) or $T_{s,W}\le B$ (deadline, $W=D$),
+> skipped when the initial temperature already satisfies it. Results no longer
+> contain `witness_state`. The warm start picks the total cooling count over the
+> whole horizon and the cheapest hours by expected (shared) and scenario prices.
+> The text below describes the earlier witness formulation.
+
 Let $A=\texttt{physical.target\_temperature\_K}$ and
 $B=A+\texttt{physical.target\_temperature\_tolerance\_K}$.
 

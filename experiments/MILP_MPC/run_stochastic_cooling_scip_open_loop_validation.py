@@ -147,7 +147,6 @@ def _summary(config: dict, prices: ScenarioPrices, result: SCIPCoolingResult) ->
         "dual_bound_EUR": result.dual_bound_EUR,
         "relative_gap_ratio": result.relative_gap,
         "warm_start_submitted": result.warm_start_submitted,
-        "witness_state": dict(zip(prices.names, result.witness_state)) if result.witness_state is not None else None,
     }
 
 def _schedule(prices: ScenarioPrices, stochastic: StochasticCoolingConfig, result: SCIPCoolingResult) -> pd.DataFrame:
