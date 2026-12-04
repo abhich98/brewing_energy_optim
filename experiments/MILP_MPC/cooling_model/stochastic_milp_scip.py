@@ -534,7 +534,7 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                 "dual_bound_EUR": dual_bound if valid_bound else None,
                 "relative_gap": gap if valid_gap and solution is not None else None,
                 "solution_acceptance_criteria": self.solution_acceptance_criteria,
-                "relative_gap": self.relative_gap,
+                "solver_relative_gap": self.relative_gap,
             })
             if not accepted and solution is not None:
                 candidate = diagnostics.trajectory(model, solution)

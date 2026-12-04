@@ -36,26 +36,26 @@ logger = get_logger().getChild(__name__)
 def get_intermediate_target_temperature(
     initial_K: float,
     target_K: float,
-    horizon_end_step: int,
-    deadline_step: int,
+    horizon_end_env_step: int,
+    deadline_env_step: int,
     power: float = 4
 ) -> float:
     """Calculate the intermediate upper threshold using a power curve."""
 
-    fraction = min(1.0, max(0.0, horizon_end_step / deadline_step))
+    fraction = min(1.0, max(0.0, horizon_end_env_step / deadline_env_step))
     curve = initial_K + (1 - (1 - fraction) ** power) * (target_K - initial_K)
     return max(target_K, curve)
 
 
-def validate_episode_clock(start: Any, steps: int, sampling_time: float) -> None:
+def validate_episode_clock(start: Any, env_steps: int, env_step_duration_s: float) -> None:
     """Reject episodes whose naive local clock cannot represent elapsed FMU time."""
-    timestamps = pd.date_range(start, periods=steps + 1, freq=pd.Timedelta(seconds=sampling_time))
+    timestamps = pd.date_range(start, periods=env_steps + 1, freq=pd.Timedelta(seconds=env_step_duration_s))
     if timestamps.tz is not None:
         raise ValueError("FMU scenario timestamps must be naive local Europe/Berlin time.")
 
     localized = timestamps.tz_localize(LOCAL_TZ, ambiguous="NaT", nonexistent="NaT")
     if localized.isna().any() or not (
-        localized[1:] - localized[:-1] == pd.Timedelta(seconds=sampling_time)
+        localized[1:] - localized[:-1] == pd.Timedelta(seconds=env_step_duration_s)
     ).all():
         raise ValueError("FMU episodes crossing a daylight-saving transition are not supported.")
 
@@ -63,8 +63,8 @@ def validate_episode_clock(start: Any, steps: int, sampling_time: float) -> None
 class StochasticCoolingController(RuleBased):
     """Plan SCIP cooling decisions and apply only shared first-stage actions.
     
-    - steps represent the discrete time steps of the FMU simulation.
-    - intervals represent the discrete first-stage intervals for the shared plan.
+    Environment steps are FMU samples; MPC intervals are clock-hour planning
+    intervals within a solve, and solve IDs identify reoptimization runs.
     """
 
     def __init__(
@@ -78,8 +78,8 @@ class StochasticCoolingController(RuleBased):
         price_file: str,
 
         interval_duration_s: float = 3600,
-        # Replanning triggers use elapsed FMU steps and predicted temperature deviation.
-        reoptimization_after: float = 1,
+        # Retry suboptimal or failed solves after completed MPC intervals.
+        reoptimization_after: int = 1,
         temperature_deviation_threshold_K: float = 0.2,
         target_temperature_offset_K: float = 1.0,
         solver_time_limit_s: float = 60,
@@ -94,24 +94,27 @@ class StochasticCoolingController(RuleBased):
 
         if env.num_envs != 1:
             raise ValueError("StochasticCoolingController requires exactly one environment.")
-        values = (interval_duration_s, reoptimization_after, solver_time_limit_s)
+        values = (interval_duration_s, solver_time_limit_s)
         if not all(isfinite(x) and x > 0 for x in values):
-            raise ValueError("Interval duration, reoptimization interval and solver time limit must be finite and positive.")
+            raise ValueError("Interval duration and solver time limit must be finite and positive.")
+        if not np.isclose(interval_duration_s, 3600):
+            raise ValueError("MPC intervals must use the configured clock-hour duration of 3600 seconds.")
+        if (
+            isinstance(reoptimization_after, bool)
+            or not isinstance(reoptimization_after, int)
+            or reoptimization_after < 1
+        ):
+            raise ValueError("reoptimization_after must be a positive number of whole MPC intervals.")
         if not all(isfinite(x) and x >= 0 for x in (temperature_deviation_threshold_K, target_temperature_offset_K)):
             raise ValueError("Temperature deviation and target temperature offset must be finite and nonnegative.")
         validate_solver_settings(solver_relative_gap, solution_acceptance_criteria)
         if not isinstance(save_solver_diagnostics, bool):
             raise ValueError("save_solver_diagnostics must be a boolean.")
 
-        self.sampling_time = float(env.get_attr("sampling_time")[0])
-        if not isfinite(self.sampling_time) or self.sampling_time <= 0:
+        self.env_step_duration_s = float(env.get_attr("sampling_time")[0])
+        if not isfinite(self.env_step_duration_s) or self.env_step_duration_s <= 0:
             raise ValueError("FMU sampling time must be finite and positive.")
-        reoptimization_steps = reoptimization_after * interval_duration_s / self.sampling_time
-        if round(reoptimization_steps) < 1 or not np.isclose(reoptimization_steps, round(reoptimization_steps)):
-            raise ValueError("Reoptimization interval must align with FMU steps.")
-        self.reoptimization_steps = int(round(reoptimization_steps))
-
-        self.interval_duration_s = interval_duration_s
+        self.retry_after_mpc_intervals = reoptimization_after
         self.temperature_deviation_threshold_K = temperature_deviation_threshold_K
         self.target_temperature_offset_K = target_temperature_offset_K
         self.solver_time_limit_s = solver_time_limit_s
@@ -127,9 +130,9 @@ class StochasticCoolingController(RuleBased):
         self.process_initial_K = float(env.get_attr("initial_temperature_K")[0])
         self.target_temperature_K = float(env.get_attr("min_temp_storage")[0])
         self.max_temperature_K = float(env.get_attr("max_temp_storage")[0])
-        self.episode_steps = int(env.get_attr("n_episode_steps")[0])
-        self.start_time = env.get_attr("scenario_time_begin")[0]
-        validate_episode_clock(self.start_time, self.episode_steps, self.sampling_time)
+        self.episode_env_steps = int(env.get_attr("n_episode_steps")[0])
+        self.episode_start_time = env.get_attr("scenario_time_begin")[0]
+        validate_episode_clock(self.episode_start_time, self.episode_env_steps, self.env_step_duration_s)
 
         self.hourly_prices = load_hourly_prices(env, price_file)
         self.prices = load_episode_prices(env, price_file, hourly_prices=self.hourly_prices)
@@ -142,16 +145,18 @@ class StochasticCoolingController(RuleBased):
         ## Track the most recent control step and solve so the controller can
         ## detect episode resets and determine when another solve is due.
         # previous FMU step, used to detect a new episode.
-        self._last_step: int | None = None 
-        # step of the most recent solve, used to determine when reoptimization is due.
-        self._last_optimization_step: int | None = None
+        self._last_env_step: int | None = None
+        self._last_solve_env_step: int | None = None
+        self._retry_env_step: int | None = None
+        self._solution_quality: str | None = None
+        self._solve_id = 0
 
         ## Store only the shared first-stage plan: each action is held through
         ## its end step, with matching predicted temperatures at interval edges.
         # shared first-stage cooling actions to execute.
         self._plan_actions: list[float] = []
         # FMU step where each planned action interval ends.
-        self._plan_end_steps: list[int] = []
+        self._interval_end_env_steps: list[int] = []
         # predicted temperatures at the plan’s interval boundaries, used to compare against observed temperatures.
         self._plan_temperatures: list[float] = []
 
@@ -161,7 +166,7 @@ class StochasticCoolingController(RuleBased):
         self._scenario_probabilities: pd.DataFrame | None = None
         self._scenario_start: pd.Timestamp | None = None
         self._scenario_end: pd.Timestamp | None = None
-        self._refresh_scenario_cache(self._issue_origin_for(pd.Timestamp(self.start_time)))
+        self._refresh_scenario_cache(self._issue_origin_for(pd.Timestamp(self.episode_start_time)))
 
     def _issue_origin_for(self, local_time: pd.Timestamp) -> pd.Timestamp:
         """Return the latest 13:00 Europe/Berlin price-scenario issue time."""
@@ -202,19 +207,19 @@ class StochasticCoolingController(RuleBased):
         logger.info("Cached price scenarios issued at %s through %s", issue_origin, self._scenario_end)
         return True
 
-    def _horizon_end_step(self, step: int) -> int:
+    def _horizon_end_env_step(self, env_step: int) -> int:
         """End the horizon at the active vintage boundary or episode deadline."""
         if self._scenario_end is None:
             raise RuntimeError("Price scenario cache has not been initialized.")
         cache_end_local = self._scenario_end.tz_convert(LOCAL_TZ).tz_localize(None)
         cache_end_position = (
-            cache_end_local - pd.Timestamp(self.start_time)
-        ).total_seconds() / self.sampling_time
-        cache_end_step = round(cache_end_position)
-        if not np.isclose(cache_end_position, cache_end_step):
+            cache_end_local - pd.Timestamp(self.episode_start_time)
+        ).total_seconds() / self.env_step_duration_s
+        cache_end_env_step = round(cache_end_position)
+        if not np.isclose(cache_end_position, cache_end_env_step):
             raise ValueError("Cached scenario coverage does not align with FMU steps.")
-        limited_end = min(self.episode_steps, cache_end_step)
-        if limited_end <= step:
+        limited_end = min(self.episode_env_steps, cache_end_env_step)
+        if limited_end <= env_step:
             raise RuntimeError("No optimization horizon remains within cached price coverage.")
         return limited_end
 
@@ -244,23 +249,25 @@ class StochasticCoolingController(RuleBased):
         return scenarios, self._scenario_probabilities.copy(), first_stage_length
 
     def control_rules(self, observation: np.ndarray) -> np.ndarray:
-        """Check the target and elapsed reoptimization interval at every FMU step."""
+        """Check the target and reoptimization triggers at every FMU step."""
 
-        step = self.env.get_attr("n_steps")[0]
-        mpc_interval = (self.start_time.minute * 60 + step * self.sampling_time) // self.interval_duration_s
-        publish_realized_prices(self.env, self.prices, step)
+        env_step = self.env.get_attr("n_steps")[0]
+        publish_realized_prices(self.env, self.prices, env_step)
 
         # A lower step count indicates a new episode; discard its previous plan.
-        if self._last_step is not None and step < self._last_step:
-            self._last_optimization_step = None
+        if self._last_env_step is not None and env_step < self._last_env_step:
+            self._last_solve_env_step = None
+            self._retry_env_step = None
+            self._solution_quality = None
+            self._solve_id = 0
             self._plan_actions = []
-            self._plan_end_steps = []
+            self._interval_end_env_steps = []
             self._plan_temperatures = []
 
-        self._last_step = step
+        self._last_env_step = env_step
         temperature = float(observation[self.temperature_index])
         ambient = float(observation[self.ambient_index])
-        now = pd.Timestamp(self.start_time) + pd.Timedelta(seconds=step * self.sampling_time)
+        now = pd.Timestamp(self.episode_start_time) + pd.Timedelta(seconds=env_step * self.env_step_duration_s)
 
         # Once the physical target is reached, stop cooling regardless of plan.
         if temperature <= self.target_temperature_K:
@@ -271,70 +278,84 @@ class StochasticCoolingController(RuleBased):
             issue_origin = self._issue_origin_for(now)
             scenario_refreshed = self._refresh_scenario_cache(issue_origin)
 
-            # Reuse the current shared action unless time, prediction error, or
-            # exhaustion of the executable plan calls for a new optimization.
-            interval = bisect_right(self._plan_end_steps, step)
-            has_plan = interval < len(self._plan_actions)
-            due = (
-                self._last_optimization_step is None
-                or step - self._last_optimization_step >= self.reoptimization_steps
+            mpc_interval = bisect_right(self._interval_end_env_steps, env_step)
+            has_plan = mpc_interval < len(self._plan_actions)
+            retry_due = (
+                self._solution_quality in {"suboptimal", "no_solution"}
+                and self._retry_env_step is not None
+                and env_step >= self._retry_env_step
             )
 
-            # Check if the predicted temperature deviates from the observed temperature beyond the allowed threshold.
+            # Compare the observation against the interpolated shared-stage trajectory.
             deviation = False
             if has_plan and self._plan_temperatures:
-                start = self._last_optimization_step if interval == 0 else self._plan_end_steps[interval - 1]
-                if start is None:
+                start_env_step = (
+                    self._last_solve_env_step if mpc_interval == 0
+                    else self._interval_end_env_steps[mpc_interval - 1]
+                )
+                if start_env_step is None:
                     raise RuntimeError("A stochastic plan has no optimization start.")
-                fraction = (step - start) / (self._plan_end_steps[interval] - start)
-                predicted = self._plan_temperatures[interval] + fraction * (
-                    self._plan_temperatures[interval + 1] - self._plan_temperatures[interval]
+                fraction = (env_step - start_env_step) / (
+                    self._interval_end_env_steps[mpc_interval] - start_env_step
+                )
+                predicted = self._plan_temperatures[mpc_interval] + fraction * (
+                    self._plan_temperatures[mpc_interval + 1] - self._plan_temperatures[mpc_interval]
                 )
                 deviation = abs(temperature - predicted) > self.temperature_deviation_threshold_K
 
-            if due or deviation or not has_plan or scenario_refreshed:
+            if self._last_solve_env_step is None or retry_due or deviation or scenario_refreshed:
                 reason = (
-                    "new 13:00 scenario vintage"
+                    "new_vintage"
                     if scenario_refreshed
-                    else "temperature deviation"
+                    else "temperature_deviation"
                     if deviation
-                    else "optimization is due"
-                    if due
-                    else "no plan"
+                    else "retry_interval"
+                    if retry_due
+                    else "initial"
                 )
-                logger.info(
-                    "Re-optimizing at FMU step %d (interval %d) because: %s",
-                    step,
-                    mpc_interval,
-                    reason,
-                )
-                self._last_optimization_step = step
-                self._optimize(step, temperature, ambient)
+                self._solve_id += 1
+                logger.info("Starting solve %d at environment step %d: %s", self._solve_id, env_step, reason)
+                self._last_solve_env_step = env_step
+                self._optimize(env_step, temperature, ambient, solve_id=self._solve_id, reason=reason)
+            elif not has_plan and self._solution_quality != "no_solution":
+                raise RuntimeError("The accepted first-stage plan ended before a new scenario vintage.")
+            elif self._solution_quality == "no_solution":
+                self.action = 1.0
             else:
-                self.action = self._plan_actions[interval]
+                self.action = self._plan_actions[mpc_interval]
+                self.metadata["mpc_interval"] = mpc_interval
                 if self._plan_temperatures:
-                    self.metadata["predicted_temperature_next_K"] = self._plan_temperatures[interval + 1]
+                    self.metadata["predicted_temperature_at_mpc_interval_end_K"] = self._plan_temperatures[mpc_interval + 1]
 
         # Expose solve and prediction details to the FMU trajectory recorder.
         self.env.set_attr("controller_metadata", self.metadata)
 
         return np.array([self.action])
 
-    def _optimize(self, step: int, env_temperature: float, ambient_temperature: float) -> None:
+    def _optimize(
+        self, env_step: int, env_temperature: float, ambient_temperature: float,
+        *, solve_id: int, reason: str,
+    ) -> None:
         """Build scenarios for the remaining horizon and solve the native SCIP model."""
 
         # Align variable-duration control intervals with the remaining FMU run.
-        end_step = self._horizon_end_step(step)
-        durations, end_steps = build_clock_hour_intervals(self.start_time, step, end_step, self.sampling_time)
-        if not durations:
+        horizon_end_env_step = self._horizon_end_env_step(env_step)
+        interval_durations_s, interval_end_env_steps = build_clock_hour_intervals(
+            self.episode_start_time, env_step, horizon_end_env_step, self.env_step_duration_s
+        )
+        if not interval_durations_s:
             raise ValueError("Cannot optimize an empty prediction horizon.")
-        starts = [step, *end_steps[:-1]]
+        interval_start_env_steps = [env_step, *interval_end_env_steps[:-1]]
+        self._retry_env_step = (
+            interval_end_env_steps[self.retry_after_mpc_intervals - 1]
+            if len(interval_end_env_steps) >= self.retry_after_mpc_intervals else None
+        )
 
         # The environment stores local naive timestamps; convert interval starts
         # to UTC for the provider-shaped hourly scenario table.
         local_starts = [
-            pd.Timestamp(self.start_time + timedelta(seconds=start * self.sampling_time))
-            for start in starts
+            pd.Timestamp(self.episode_start_time + timedelta(seconds=start * self.env_step_duration_s))
+            for start in interval_start_env_steps
         ]
         if any(timestamp.tzinfo is not None for timestamp in local_starts):
             raise ValueError("FMU scenario timestamps must be naive local Europe/Berlin time.")
@@ -347,15 +368,15 @@ class StochasticCoolingController(RuleBased):
 
         # Use the intermediate curve before the deadline and the physical
         # target-plus-tolerance requirement for a horizon reaching the deadline.
-        is_deadline = end_step == self.episode_steps
+        is_deadline = horizon_end_env_step == self.episode_env_steps
         current_target_temp = self.target_temperature_K if is_deadline else get_intermediate_target_temperature(
             self.process_initial_K,
             self.target_temperature_K,
-            end_step,
-            self.episode_steps,
+            horizon_end_env_step,
+            self.episode_env_steps,
         )
         parameters = dict(self.optim_model_parameters)
-        deadline_state = len(durations) if is_deadline else None
+        deadline_state = len(interval_durations_s) if is_deadline else None
         if current_target_temp >= env_temperature:
             # State 0 already satisfies the milestone; represent that with an upper threshold.
             deadline_state = 1
@@ -364,16 +385,17 @@ class StochasticCoolingController(RuleBased):
         # vary, with shared first-stage actions enforced by the stochastic model.
         upper = max(self.max_temperature_K, env_temperature)
         points = sample_temperature_breakpoints(upper, 
-                                                self.target_temperature_K - self.target_temperature_offset_K, 
+                                                current_target_temp - self.target_temperature_offset_K, 
                                                 self.breakpoint_resolution)
+        logger.info("Running stochastic cooling optimization from environment temperature: %s, current target temperature: %s", env_temperature, current_target_temp)
         physical = CoolingConfig(
             initial_temperature_K=env_temperature,
             target_temperature_K=current_target_temp,
             target_temperature_tolerance_K=0.0, # Not useful in this context, the lowest breakpoint will define the effective tolerance
             temperature_breakpoints_K=points,
             prices_EUR_per_kWh=scenarios.iloc[:, 0].tolist(),
-            interval_durations_s=durations,
-            ambient_temperatures_K=[ambient_temperature] * len(durations),
+            interval_durations_s=interval_durations_s,
+            ambient_temperatures_K=[ambient_temperature] * len(interval_durations_s),
             **parameters,
         )
 
@@ -396,40 +418,81 @@ class StochasticCoolingController(RuleBased):
 
         # Discard stale schedules before handling this solve's outcome.
         self._plan_actions = []
-        self._plan_end_steps = []
+        self._interval_end_env_steps = []
         self._plan_temperatures = []
 
+        self._solution_quality = (
+            "optimal" if result.accepted and result.status == "optimal"
+            else "suboptimal" if result.accepted else "no_solution"
+        )
+        solve_record = {
+            "solve_id": solve_id,
+            "env_step": env_step,
+            "timestamp": local_starts[0],
+            "reason": reason,
+            "solver_status": result.status,
+            "solution_quality": self._solution_quality,
+            "accepted": result.accepted,
+            "solver_gap_ratio": result.relative_gap,
+            "objective_EUR": result.objective_EUR,
+            "dual_bound_EUR": result.dual_bound_EUR,
+            "warm_start_retained": result.warm_start_submitted,
+            "first_stage_mpc_intervals": first_stage_length,
+            "horizon_mpc_intervals": len(interval_durations_s),
+            "horizon_end_env_step": horizon_end_env_step,
+            "retry_env_step": self._retry_env_step if self._solution_quality != "optimal" else None,
+        }
+        self.metadata = {
+            "solve_id": solve_id,
+            "mpc_interval": None,
+            "solution_quality": self._solution_quality,
+            "predicted_ambient_temperature_K": ambient_temperature,
+            "milestone_temperature_K": current_target_temp,
+            "solver_gap_ratio": result.relative_gap,
+            "solve_record": solve_record,
+            "plan_records": [],
+        }
         if not result.accepted:
-            # A failed solve falls back to cooling and retries at the next
-            # configured trigger instead of reusing an invalid optimization.
             self.action = 1.0
-            self._plan_actions = [1.0]
-            self._plan_end_steps = end_steps[:1]
-            self.metadata = {
-                "status": f"fallback: {result.status}",
-                "predicted_ambient_temperature_K": ambient_temperature,
-                "milestone_temperature_K": current_target_temp,
-                "solver_gap_ratio": result.relative_gap,
-            }
-            logger.warning("Stochastic MPC fallback at step %s: %s", step, result.status)
+            self.metadata["status"] = f"fallback: {result.status}"
+            logger.warning("Stochastic MPC fallback at environment step %s: %s", env_step, result.status)
             return
 
-        if result.cooling_on is None or result.temperature_K is None:
+        if result.cooling_on is None or result.temperature_K is None or result.power_kW is None:
             raise RuntimeError("Accepted SCIP solution has no trajectories.")
 
         # Keep only common first-stage decisions; recourse actions remain
         # predictions and are never applied before the next re-optimization.
         self._plan_actions = [float(action) for action in result.cooling_on[0][:first_stage_length]]
-        self._plan_end_steps = end_steps[:first_stage_length]
+        self._interval_end_env_steps = interval_end_env_steps[:first_stage_length]
         self._plan_temperatures = result.temperature_K[0][:first_stage_length + 1]
         self.action = self._plan_actions[0]
 
-        self.metadata = {
+        plan_records = []
+        for scenario_index, scenario in enumerate(scenarios.columns):
+            for mpc_interval, duration_s in enumerate(interval_durations_s):
+                plan_records.append({
+                    "solve_id": solve_id,
+                    "scenario": scenario,
+                    "probability": probabilities["probability"].iloc[scenario_index],
+                    "mpc_interval": mpc_interval,
+                    "interval_start_env_step": interval_start_env_steps[mpc_interval],
+                    "interval_end_env_step": interval_end_env_steps[mpc_interval],
+                    "interval_start_timestamp": local_starts[mpc_interval],
+                    "interval_end_timestamp": local_starts[mpc_interval] + pd.Timedelta(seconds=duration_s),
+                    "duration_s": duration_s,
+                    "first_stage": mpc_interval < first_stage_length,
+                    "price_EUR_per_kWh": scenarios.iloc[mpc_interval, scenario_index],
+                    "predicted_temperature_start_K": result.temperature_K[scenario_index][mpc_interval],
+                    "predicted_temperature_end_K": result.temperature_K[scenario_index][mpc_interval + 1],
+                    "cooling_on": result.cooling_on[scenario_index][mpc_interval],
+                    "thermal_power_kW": result.power_kW[scenario_index][mpc_interval],
+                })
+        self.metadata.update({
             "status": result.status,
-            "predicted_temperature_next_K": self._plan_temperatures[1],
-            "predicted_ambient_temperature_K": ambient_temperature,
-            "milestone_temperature_K": current_target_temp,
-            "solver_gap_ratio": result.relative_gap,
+            "mpc_interval": 0,
+            "predicted_temperature_at_mpc_interval_end_K": self._plan_temperatures[1],
             "scenario_count": len(probabilities),
             "scenario_probabilities": json.dumps(dict(zip(probabilities["scenario"], probabilities["probability"]))),
-        }
+            "plan_records": plan_records,
+        })

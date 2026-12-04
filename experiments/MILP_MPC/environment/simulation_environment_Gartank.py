@@ -15,6 +15,14 @@ from eta_utility.eta_x.envs import BaseEnvSim, StateConfig, StateVar
 
 log = get_logger().getChild(__name__)
 
+MPC_PLAN_COLUMNS = [
+    "solve_id", "scenario", "probability", "mpc_interval",
+    "interval_start_env_step", "interval_end_env_step",
+    "interval_start_timestamp", "interval_end_timestamp", "duration_s",
+    "first_stage", "price_EUR_per_kWh", "predicted_temperature_start_K",
+    "predicted_temperature_end_K", "cooling_on", "thermal_power_kW",
+]
+
 
 class Gartank(BaseEnvSim):
     version = "v1.0"
@@ -112,8 +120,15 @@ class Gartank(BaseEnvSim):
         self.endpoint_price_EUR_per_kWh: float | None = None
         observations, info = super().reset(seed=seed, options=options)
         self.records: list[dict[str, Any]] = []
+        self.controller_solve_records: list[dict[str, Any]] = []
+        self.controller_plan_records: list[dict[str, Any]] = []
+        self._recorded_solve_ids: set[int] = set()
         self._rendered = False
         self.records.append({
+            "env_step": 0,
+            "solve_id": None,
+            "mpc_interval": None,
+            "solution_quality": None,
             "timestamp": self.scenario_time_begin,
             "storage_temperature_K": self.state["storage_temperature"],
             "ambient_temperature_K": self.state["ambient_temp"],
@@ -125,6 +140,7 @@ class Gartank(BaseEnvSim):
             "cost_EUR": 0.0,
             "controller_status": None,
             "predicted_temperature_next_K": None,
+            "predicted_temperature_at_mpc_interval_end_K": None,
             "predicted_ambient_temperature_K": None,
         })
         return observations, info
@@ -158,7 +174,22 @@ class Gartank(BaseEnvSim):
         if not np.isfinite(observations).all() or not np.isfinite(power_W):
             raise ValueError(f"FMU returned non-finite values at step {self.n_steps}.")
         energy_J = power_W * self.sampling_time
+
+        # A solve's metadata is reused across FMU steps; persist it only once.
+        solve_record = self.controller_metadata.get("solve_record")
+        if solve_record is not None and solve_record["solve_id"] not in self._recorded_solve_ids:
+            self.controller_solve_records.append(solve_record)
+            self.controller_plan_records.extend(self.controller_metadata["plan_records"])
+            self._recorded_solve_ids.add(solve_record["solve_id"])
+        predicted_interval_end = self.controller_metadata.get(
+            "predicted_temperature_at_mpc_interval_end_K",
+            self.controller_metadata.get("predicted_temperature_next_K"),
+        )
         self.records.append({
+            "env_step": self.n_steps,
+            "solve_id": self.controller_metadata.get("solve_id"),
+            "mpc_interval": self.controller_metadata.get("mpc_interval"),
+            "solution_quality": self.controller_metadata.get("solution_quality"),
             "timestamp": self.scenario_time_begin + timedelta(seconds=self.n_steps * self.sampling_time),
             "storage_temperature_K": self.state["storage_temperature"],
             "ambient_temperature_K": self.state["ambient_temp"],
@@ -169,7 +200,8 @@ class Gartank(BaseEnvSim):
             "energy_J": energy_J,
             "cost_EUR": energy_J / 3_600_000 * price_EUR_per_kWh,
             "controller_status": self.controller_metadata.get("status"),
-            "predicted_temperature_next_K": self.controller_metadata.get("predicted_temperature_next_K"),
+            "predicted_temperature_next_K": predicted_interval_end,
+            "predicted_temperature_at_mpc_interval_end_K": predicted_interval_end,
             "predicted_ambient_temperature_K": self.controller_metadata.get("predicted_ambient_temperature_K"),
             "milestone_temperature_K": self.controller_metadata.get("milestone_temperature_K"),
             "intermediate_tolerance_K": self.controller_metadata.get("intermediate_tolerance_K"),
@@ -200,6 +232,14 @@ class Gartank(BaseEnvSim):
                       decimal=".",
                       index=False
                       )
+        if self.controller_solve_records:
+            solve_path = Path(self.path_results) / f"{self.run_name}_solves.csv"
+            plan_path = Path(self.path_results) / f"{self.run_name}_mpc_plan.csv"
+            pd.DataFrame(self.controller_solve_records).to_csv(solve_path, sep=";", index=False)
+            pd.DataFrame(self.controller_plan_records, columns=MPC_PLAN_COLUMNS).to_csv(
+                plan_path, sep=";", index=False
+            )
+            log.info("Solve summary: %s; MPC plans: %s", solve_path, plan_path)
         reached = result[result["storage_temperature_K"] <= self.min_temp_storage]
         log.info("Trajectory: %s", path)
         log.info(

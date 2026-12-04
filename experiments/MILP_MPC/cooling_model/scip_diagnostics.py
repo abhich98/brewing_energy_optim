@@ -32,7 +32,7 @@ class SCIPDiagnostics:
         self.write_status("inputs", asdict(self.config))
         with (self.path / "prices.csv").open("w", newline="", encoding="utf-8") as file:
             writer = csv.writer(file)
-            writer.writerow(["scenario", "probability", "interval", "elapsed_start_s",
+            writer.writerow(["scenario", "probability", "mpc_interval", "elapsed_start_s",
                              "duration_s", "first_stage", "price_EUR_per_kWh"])
             for scenario, prices in enumerate(self.config.prices_EUR_per_kWh):
                 elapsed = 0.0
@@ -53,7 +53,7 @@ class SCIPDiagnostics:
                 row: dict[str, object] = {
                     "scenario": scenario,
                     "probability": self.config.probabilities[scenario],
-                    "interval": interval,
+                    "mpc_interval": interval,
                     "elapsed_start_s": elapsed,
                     "duration_s": duration,
                     "first_stage": interval < self.config.first_stage_intervals,
