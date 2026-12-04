@@ -1,4 +1,20 @@
-# Gärtank FMU Reliability Test - reference cycle
+# Test cases
+
+## Electricity price forecasting
+
+Run the focused synthetic-data tests without the FMU or solver:
+
+```bash
+uv run python -m unittest discover -s experiments/MILP_MPC/tests -p 'test_forecasting_*.py' -v
+```
+
+These cover Berlin DST alignment, holiday and availability features, training
+cutoffs, out-of-sample bootstrapping, scenario probabilities, negative-price
+VAT treatment and known-price alignment. For the chronological 2024
+backtest, monthly snapshots and 2025 scenario evaluation, see
+[`PRICE_FORECASTING.md`](docs/PRICE_FORECASTING.md).
+
+## Gärtank FMU reliability test - reference cycle
 
 The `reference_cycle` feasibility baseline uses the FMU with `eta_utility` and a simple reference controller; it is not the planned MILP controller. The controller cools continuously to 275.15 K, then switches cooling off until the tank warms to 287.65 K, repeating this hysteresis.
 

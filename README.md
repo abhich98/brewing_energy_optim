@@ -47,8 +47,8 @@ To this end, the project is developing a stochastic MPC framework that incorpora
 
 ### Current status
 
-- Implemented: the standalone two-stage stochastic cooling MILP, input validation, forecast scripts and tests.
-- Planned: configurable optimality-gap acceptance, a heuristic warm-start trajectory, the stochastic MPC controller, and the FMU integration runner.
+- Implemented: standalone Pyomo and native SCIP stochastic cooling MILPs, input validation, forecast scripts and tests. The SCIP model supports a validated heuristic warm start and configurable optimality-gap acceptance.
+- Planned: the stochastic MPC controller and the FMU integration runner.
 
 ## Installation details
 
@@ -66,5 +66,5 @@ The bundled FMU includes a Linux binary as well as a Windows binary.
 
 # References
 
-1. Adrian von Hayn, 2025. Dissertation: .
+1. Adrian von Hayn, 2025. Dissertation: Regelbasierte Energiekostenoptimierung industrieller Kälteversorgungssysteme durch Reaktion auf volatile Strompreise am Beispiel des Brauprozesses.
 2. Elizabeth J. Lodolo, Johan L.F. Kock, Barry C. Axcell, Martin Brooks, The yeast Saccharomyces cerevisiae– the main character in beer brewing, FEMS Yeast Research, Volume 8, Issue 7, November 2008, Pages 1018–1036, https://doi.org/10.1111/j.1567-1364.2008.00433.x
