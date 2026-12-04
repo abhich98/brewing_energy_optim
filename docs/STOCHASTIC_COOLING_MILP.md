@@ -2,10 +2,7 @@
 
 This document describes the native SCIP formulation in
 [`stochastic_cooling_scip.py`](../experiments/MILP_MPC/cooling_model/stochastic_cooling_scip.py).
-The separate Pyomo implementation in
-[`stochastic_cooling_milp.py`](../experiments/MILP_MPC/cooling_model/stochastic_cooling_milp.py)
-still uses its earlier terminal and frozen-completion formulation and accepts
-negative prices. The native SCIP model is a standalone prediction and optimization model: it does not call the FMU,
+The native SCIP model is a standalone prediction and optimization model: it does not call the FMU,
 generate forecasts, calculate milestones, or implement an MPC controller.
 
 ## Indices and inputs
@@ -19,7 +16,7 @@ intervals, and $t=0,\ldots,N$ index temperature states. The inputs are:
 | `prices_EUR_per_kWh` | One length-$N$ nonnegative price trajectory per scenario, in EUR/kWh. |
 | `probabilities` | One nonnegative probability per scenario, summing to one. |
 | `first_stage_intervals` | Number $K$ of intervals with shared cooling actions, from 0 to $N$. |
-| `deadline_state` | Optional state index $D$ from 1 to $N$; if present, a state must enter the target band by $D$. |
+| `deadline_state` | Optional state index $D$ from 1 to $N$; if present, a state must be at or below target plus tolerance by $D$. |
 
 The horizon length $N$ comes from `physical.prices_EUR_per_kWh`. Those
 deterministic price values are validated but **are not used in the stochastic
@@ -44,8 +41,9 @@ ambient inputs may be omitted. Breakpoints can extend below 275.15 K, where
 the empirical capacity correlation is extrapolated, provided the first
 breakpoint is at least 273.15 K and has nonnegative capacity.
 
-The shared stochastic configuration checks that prices are finite and each
-trajectory has length $N$. The native SCIP optimizer additionally rejects
+The shared stochastic configuration checks that prices are finite, each
+trajectory has length $N$, and prices match exactly across scenarios for
+every interval before $K$. The native SCIP optimizer additionally rejects
 negative scenario prices.
 Zero prices are allowed. The unused deterministic prices in `physical` are
 not part of this nonnegative-price check. Probabilities must be finite and
@@ -57,10 +55,9 @@ restriction means such scenarios cannot be represented without changing the
 input policy.
 
 The model has no timestamps and cannot check whether prices were published
-at forecast time, whether scenario entries are aligned to actual clock times,
-or whether published prices are identical across scenarios. Those checks are
-the caller's responsibility. The interval count makes the stage boundary an
-interval boundary; the model does not split intervals.
+at forecast time or whether scenario entries are aligned to actual clock
+times. Those checks are the caller's responsibility. The interval count makes
+the stage boundary an interval boundary; the model does not split intervals.
 
 ## Variables and cooling capacity
 
@@ -89,8 +86,6 @@ q_{\min}\leq q_{s,t}\leq q_{\max},\qquad
 0\leq v_{s,t}\leq q_{\max}\quad[\mathrm{kW}].
 $$
 
-The Pyomo model also exposes `power_W = 1000 * power_kW`.
-
 The breakpoint capacity values use the same empirical correlation as the
 deterministic model:
 
@@ -101,8 +96,7 @@ q(T_{\mathrm K}) =
 $$
 
 For each scenario and interval, the piecewise linear interpolation is evaluated
-at the interval-start temperature $T_{s,t}$. Pyomo can use `Piecewise`; native
-SCIP uses interpolation weights
+at the interval-start temperature $T_{s,t}$. SCIP uses interpolation weights
 $\lambda_{s,t,j}\in[0,1]$:
 
 $$
@@ -158,18 +152,19 @@ $$
 
 ## Two stages and objective
 
-For $K=$ `first_stage_intervals`, the model imposes
+For $K=$ `first_stage_intervals`, the model uses common physical variables
+throughout the first stage:
 
 $$
-u_{s,t}=u_{0,t},\qquad s>0,\quad t=0,\ldots,K-1.
+T_{s,t}=T_t,\quad b_{s,t}=b_t\quad(t\leq K),\qquad
+(u,q,v,\lambda,y)_{s,t}=(u,q,v,\lambda,y)_t\quad(t<K).
 $$
 
-Actions from interval $K$ onward may differ by scenario. Thus $K=0$ shares no
-actions, while $K=N$ shares all of them. Although temperatures, capacities,
-and powers are scenario-indexed, the common initial temperature, physics,
-ambient inputs, and shared actions make temperatures identical through state
-$K$ and capacities and powers identical during intervals $t<K$ (up to solver
-tolerances). If $K<N$, capacities at interval $K$ are still identical, but
+These are shared SCIP variables, not duplicated variables tied by equality
+constraints. Witness variables exist only through state $W$; $y$ exists only
+with the CC representation. Actions from interval $K$ onward may differ by
+scenario. Thus $K=0$ shares no actions, while $K=N$ shares all of them.
+If $K<N$, capacities at interval $K$ are still identical, but
 actions and powers may differ; subsequent temperatures may diverge.
 Later prices can influence the shared decisions through the objective, which
 minimizes expected electricity cost:
@@ -182,14 +177,12 @@ $$
 Here $p_{s,t}$ is in EUR/kWh, $v_{s,t}$ in kW and $\Delta t_t$ in seconds.
 The model uses the supplied price for each entire interval, including
 variable-duration intervals. It does not derive prices from timestamps.
-For comparison with historical FMU reporting, the caller must prepare interval
-prices consistently with the interval-end price convention described in
-[`README.md`](../README.md); the stochastic model does not perform that
-aggregation.
+The caller supplies the interval prices; the stochastic model does not
+perform price resampling or endpoint aggregation.
 
 ## Temperature dynamics
 
-For every scenario and interval, including after any target-band entry,
+For every scenario and interval, including after any target witness,
 forward-Euler dynamics apply:
 
 $$
@@ -202,7 +195,7 @@ and there is no big-M relaxation of the heat balance. If ambient temperatures
 are omitted when $UA=0$, a zero placeholder has no effect on the heat-transfer
 term.
 
-## Intermediate target and deadline band entry
+## Intermediate target and deadline threshold
 
 Let $A=\texttt{physical.target\_temperature\_K}$ and
 $B=A+\texttt{physical.target\_temperature\_tolerance\_K}$.
@@ -213,7 +206,7 @@ $$
 \begin{cases}
 T_{s,t}\leq A\text{ for some }t\in\{0,\ldots,N\},
 &\text{if }\texttt{deadline\_state}=\texttt{None},\\
-A\leq T_{s,t}\leq B\text{ for some }t\in\{0,\ldots,D\},
+T_{s,t}\leq B\text{ for some }t\in\{0,\ldots,D\},
 &\text{otherwise}.
 \end{cases}
 $$
@@ -224,8 +217,9 @@ $$
   not calculate the milestone and does not require the final state to stay
   below it.
 - **Deadline within the horizon** (`deadline_state=D`): every scenario must
-  enter the band at an interval-boundary state no later than $D$. Entry at
-  state 0 counts. It need not remain in the band at $D$ or at the final state.
+  reach at or below $B$ at an interval-boundary state no later than $D$.
+  State 0 counts. The temperature may be below $A$ and need not remain
+  below $B$ at $D$ or at the final state.
 
 The SCIP formulation introduces a binary witness $b_{s,t}$ for each scenario
 and $t=0,\ldots,W$, where $W=N$ for intermediate runs and $W=D$ for deadline
@@ -241,17 +235,16 @@ $$
 T_{s,t}\leq A+(H-A)(1-b_{s,t}).
 $$
 
-For a deadline run, the selected state must be in the band:
+For a deadline run, the selected state must be at or below the upper threshold:
 
 $$
-\begin{aligned}
-T_{s,t}&\geq A-(A-L)(1-b_{s,t}),\\
-T_{s,t}&\leq B+\max(0,H-B)(1-b_{s,t}).
-\end{aligned}
+T_{s,t}\leq B+(H-B)(1-b_{s,t}).
 $$
 
 When $b_{s,t}=1$, the corresponding condition applies. When it is zero, the
 inequalities impose no restrictions beyond $L\leq T_{s,t}\leq H$.
+If $B\geq H$, the deadline threshold is automatically satisfied by every
+permitted temperature.
 Exactly one state is selected as a witness, but the temperature may satisfy
 the condition at other states too; the witness need not be the first.
 The formulation has no completion binaries or big-M thermal relaxation,
@@ -268,56 +261,29 @@ prices. If the physical process ends on entry, these post-entry costs and
 constraints are modeling approximations, not a faithful simulation of that
 stopping rule.
 
-Removing the frozen-state constraints may improve solve times, but the witness
-binaries still introduce combinatorial choices. Any performance improvement
-must be measured on representative instances rather than assumed.
-
-The deadline band is inclusive: MILP constraints do not express strict
+The threshold is inclusive: MILP constraints do not express strict
 inequalities. The upper bound permits temperatures above the exact target, so
 the caller must ensure the tolerance is acceptable for the physical process.
 The model does not check a separate FMU target or apply the deterministic
 controller's target offset.
 
-**Discrete intervals can skip the band.** A full cooling interval can take
-the modeled temperature from above $B$ to below $A$ without an interval-boundary
-state in the band. The model cannot witness band entry during an interval, so a
-deadline run may be infeasible even when the real process passes through the
-band between boundaries. Shorter intervals can help, but feasibility is not
-guaranteed.
-
-## Pyomo implementation
-
-Construct a `StochasticCoolingConfig`, then call
-`StochasticCoolingOptimizer(config, time_limit_s=...).build()` and
-`optimizer.solve(model)`. The optimizer inherits the shared
-`BaseCoolingOptimizer` interface and delegates solving to the deterministic
-`solve_model` function. These calls build the earlier Pyomo formulation, not
-the native SCIP witness formulation described above: the Pyomo model freezes
-after completion, requires the intermediate target at the final state, and
-does not reject negative prices.
-
-The solver must be available through Pyomo. An infeasible result is returned
-without loading a solution. Only a result reported as optimal with solver
-status `ok` is loaded into the model; an unproven feasible incumbent, such as
-one returned at a time limit, is not accepted and raises an error. Read the
-solver result before using model variables.
-
-The existing Pyomo-focused tests in
-[`test_stochastic_cooling_milp.py`](../experiments/MILP_MPC/tests/test_stochastic_cooling_milp.py)
-were written against the former `model` package name and the previous target
-configuration; they need updating for the current interface.
+**Discrete intervals can skip the band.** A cooling interval can take
+temperature from above $B$ to below $A$ without an interval-boundary state in
+$[A,B]$. Such a state satisfies the current upper-threshold constraint, but
+the model does not establish that the real process remains in the band.
+Temperature is evaluated only at interval boundaries.
 
 ## Native PySCIPOpt implementation
 
-`SCIPStochasticCoolingOptimizer` uses the same validated
-`StochasticCoolingConfig` and capacity function as the Pyomo model. It is
-therefore not yet independent of the Pyomo package, although it builds and
-solves its own native SCIP model. Both
+`SCIPStochasticCoolingOptimizer` uses `StochasticCoolingConfig` and the shared
+capacity function; their modules import Pyomo even though the optimizer builds
+and solves a native SCIP model. Both
 `SOS2` and a binary convex-combination (`CC`) piecewise representation are
 supported. The `physical.solver` field is validated by the shared configuration
 but does not select the SCIP backend.
 
-Construct the optimizer with `relative_gap=0.05` by default, optionally set
+Construct the optimizer with `solver_relative_gap=0.05` and
+`solution_acceptance_criteria="relative_gap"` by default, optionally set
 `time_limit_s`, build the model and call `solve(model)`. The returned
 `SCIPCoolingResult` includes the SCIP status, whether the result was accepted,
 objective, dual bound, SCIP relative gap, trajectories, the selected
@@ -326,34 +292,42 @@ start was submitted. Trajectories and objective are omitted for a rejected
 result. SCIP's relative gap uses
 `abs(primal_bound - dual_bound) / min(abs(primal_bound), abs(dual_bound))`,
 with special handling for zero or opposite-sign bounds; it may report an
-infinite gap. Only an optimal solution, or an incumbent whose finite
-solver-reported gap and finite bound meet the configured threshold, is
-accepted. A time limit does not by itself make an incumbent acceptable.
+infinite gap.
 The open-loop runner writes this solver-reported ratio as
-`relative_gap_ratio` in `summary.json`; it is not a percentage. The configured
-`solver.relative_gap` remains the stopping/acceptance threshold.
+`relative_gap_ratio` in `summary.json`; it is not a percentage. An unavailable
+or infinite solver-reported gap is recorded as `null`.
 
-By default a greedy trajectory is constructed independently for each scenario.
-It cools toward the applicable target while avoiding a step below the
-breakpoint minimum, or below the target before a deadline-band witness. After
-finding a witness it stays off unless cooling is needed to prevent exceeding
-the upper breakpoint. It applies the normal dynamics for the full horizon and
-selects the first qualifying state. SCIP checks the complete candidate before
-submission. An infeasible or unretained candidate is not used. This
-price-independent heuristic is not a guarantee of feasibility or improved
-runtime. Disable it with `use_heuristic_start=False`.
+By default the warm start estimates first-stage and recourse cooling counts
+using a greedy simulation. Its first-stage intermediate temperature divides
+the initial-to-threshold temperature difference in proportion to first-stage
+duration. It chooses up to one more interval than the greedy count, ranking
+first-stage intervals by probability-weighted price times duration and
+recourse intervals by each scenario's price times duration. Recourse selection
+ends at the deadline, if present. It simulates the resulting trajectories,
+selects qualifying witnesses, and after the deadline turns cooling on only
+when necessary to avoid the upper breakpoint and feasible with respect to the
+lower breakpoint. SCIP checks the complete candidate and prints violations
+before rejecting an infeasible start. A rejected or unretained candidate is
+not used; the heuristic does not guarantee feasibility or improved runtime.
+Disable it with `use_heuristic_start=False`.
 
-The former `completed` fields have been replaced by model `witness` variables
-and result `witness_state` indices; a witness is not a monotonic completion
-flag.
+`solution_acceptance_criteria` selects one of two policies:
 
-The default relative-gap limit is 0.05. An optional positive finite
-`time_limit_s` sets SCIP's time limit. A result is accepted if SCIP reports
-`optimal`, or if it reports an incumbent with one of `gaplimit`, `timelimit`,
-`nodelimit`, `stallnodelimit`, or `totalnodelimit` and both its dual bound and
-relative gap are finite and its gap is no greater than the configured limit.
-A time limit alone does not make an incumbent acceptable. Rejected results
-contain no objective or trajectories.
+- `"relative_gap"` accepts a feasible optimal solution, or an incumbent with
+  finite bound and gap no greater than `solver_relative_gap` after `gaplimit`,
+  `timelimit`, `nodelimit`, `stallnodelimit`, or `totalnodelimit`.
+- `"warm_start_retained"` accepts the best feasible incumbent regardless of its
+  bound or gap, provided SCIP retained the warm start and terminates with one of
+  those statuses or `optimal`. Otherwise the result is rejected, including an
+  optimal result without a retained warm start. The incumbent is no worse than
+  the warm start for the model's objective, but its actual optimality and
+  physical performance are not guaranteed.
+
+`solver_relative_gap` controls SCIP's stopping gap in both modes and must be
+finite between 0 and 1. In `"relative_gap"` mode it is also the acceptance
+threshold. The previous `relative_gap` input must be replaced with these settings.
+An optional positive finite `time_limit_s` sets SCIP's time limit. Rejected
+results contain no objective or trajectories.
 
 The native SCIP tests cover interpolation, recourse, duration-dependent
 dynamics, witness requirements, infeasibility, warm starts, and gap acceptance:
@@ -372,40 +346,148 @@ uv run python experiments/MILP_MPC/run_stochastic_cooling_scip_open_loop_validat
 
 The default configuration is
 [`stochastic_cooling_scip_open_loop_validation.json`](../experiments/MILP_MPC/config/stochastic_cooling_scip_open_loop_validation.json).
-It selects the 2025-11-08 13:00 Europe/Berlin forecast origin, all ten scenario
+It selects the 2025-11-08 13:00 Europe/Berlin forecast origin, all scenario
 columns and their recorded probabilities, a 72-hour horizon and deadline, and
-a 287.65 K to 275.15 K cooling run with a 0.05 K deadline tolerance. Its
+a 287.65 K to 274.15 K cooling run with a 1.5 K deadline tolerance. Its
 physical inputs match the existing open-loop tank properties, use no ambient
 heat transfer, and use the CC representation. The first-stage length is derived
 from the selected origin's contiguous `is_known` prefix, not assumed to be
 24 hours; for this origin it is 35 hours. Known-stage prices for all scenarios
-are replaced with `scenario_000` values, and any replacements are counted.
+must match `scenario_000` exactly or the runner rejects the input.
 Forecast timestamps are UTC interval starts.
 
-**Price assumption:** at the user's request, the runner treats the supplied
-CSV values as *net* EUR/kWh, adds 0.033 EUR/kWh, and applies 19% VAT when the
-subtotal is positive. However, the forecasting provider documents this same
-CSV as already **gross**, and its saved configuration already contains those
-charges. The selected treatment can therefore apply them twice; the runner
-logs a warning and records the assumption. Confirm the input's provenance
-before interpreting the costs as an industrial tariff. Set `input_price_basis`
-to `gross` to use already-gross values without adding the charges again. The configured
-`floor_zero` policy then replaces any negative converted gross prices with
+**Price assumption:** the runner expects scenario prices already expressed
+as gross EUR/kWh and does not apply taxes or levies. Confirm the input's
+provenance before interpreting the costs. The configured `floor_zero` policy
+replaces any negative gross prices with
 zero and reports their count; this deliberately changes the price scenarios.
 Set the policy to `reject` to fail instead. Zero prices remain valid.
+Selected scenario probabilities are normalized to sum to one; each selected
+scenario needs exactly one finite nonnegative probability and their total
+must be positive. Additional rows for unselected scenarios are allowed.
 
 Paths in the JSON are relative to `experiments/MILP_MPC`. Use `--config` to
 choose another configuration and `--output-dir` to specify a new, non-existing
 output directory. Otherwise, each run creates a uniquely named directory
 under `results/stochastic_cooling_scip`. Its `summary.json` records the input
-configuration, transformation counts, probabilities, solver status, gap and
+configuration, flooring count, probabilities, solver status, gap and
 witness states. For an accepted solution, `schedule.csv` contains one row per
 scenario and interval with prices, temperatures, cooling power, energy and
 cost. A rejected solution writes only the summary and exits with an error.
 The runner does not execute or compare an FMU trajectory.
 
-## Not yet implemented
+## Closed-loop stochastic MPC with simulated scenarios
 
-The stochastic MPC controller, milestone calculation and FMU integration
-runner remain future work. Standalone price-forecasting components exist but
-are not integrated with this cooling model.
+[`run_stochastic_milp_mpc.py`](../experiments/MILP_MPC/run_stochastic_milp_mpc.py)
+runs the SCIP controller against the Gärtank FMU. Configure it in
+[`stochastic_milp_mpc.json`](../experiments/MILP_MPC/config/stochastic_milp_mpc.json):
+
+```bash
+uv run python experiments/MILP_MPC/run_stochastic_milp_mpc.py
+```
+
+Set `paths.relpath_scenarios` to a directory containing the configured ambient
+and price CSV files; the example currently uses an absolute local path. Set
+`agent_specific.price_file` to the gross-price CSV. The controllers load and
+validate prices; the environment receives the current and next-step realized
+prices from the controller for trajectory and cost reporting. Episode start
+and end are set by `scenario_time_begin` and `scenario_time_end`.
+The episode uses naive Europe/Berlin local timestamps. Episodes crossing a
+daylight-saving transition are explicitly rejected because the FMU's naive
+clock cannot represent the missing or repeated local hour reliably.
+
+The controller checks the measured target at every FMU step. It replans when
+the configured elapsed reoptimization interval has passed, when temperature
+deviates from the linearly interpolated prediction by more than
+`temperature_deviation_threshold_K`, or when its shared plan ends. A solve
+may therefore begin inside a clock hour; the first interval is partial.
+The first stage comprises all intervals whose start is before the cached
+vintage's exclusive publication boundary, up to the end of the optimization
+horizon. Its length is recalculated at each solve; it is not a fixed controller
+setting. Only these shared actions are retained for execution, never
+scenario-specific recourse actions. At every solve, ambient temperature is held
+at the latest measurement throughout the prediction horizon, and the same
+estimate is used for every price scenario. Actual ambient temperature varies
+in the FMU, so this simplification can cause temperature prediction error.
+Reoptimization refreshes the estimate; it is not an ambient forecast.
+
+The example controller config uses `"solution_acceptance_criteria":
+"warm_start_retained"` and `"solver_relative_gap": 0.05`: SCIP can stop early at a 5% gap, but an
+otherwise eligible incumbent is also accepted at the time limit with a larger
+or unavailable gap. Use `"relative_gap"` to require a proven bound.
+
+Planning uses the cached price for each interval's starting clock hour,
+including partial-hour intervals. Actual FMU cost reporting instead uses the
+realized price at the end of each simulation step, so predicted and reported
+costs may differ at hourly boundaries.
+
+For an intermediate horizon, the witness threshold is
+`max(target, curve)`, where the curve is the fourth-power milestone evaluated
+at the horizon endpoint's fraction of the episode. For a horizon reaching
+the deadline, the threshold is the physical target; the controller sets the
+model's target tolerance to zero. If the intermediate milestone is already
+at or above the observed temperature, the current `CoolingConfig` validation
+rejects the solve even though the initial state would satisfy the milestone.
+The controller stops cooling once the measured temperature reaches the
+physical target, and the environment can end early with `stop_at_target`.
+The deadline threshold does **not** guarantee the FMU actually reaches the
+physical target, due to model mismatch. The trajectory CSV
+records a `deadline` or `target_reached` completion reason and solver metadata.
+When SCIP has no accepted solution, the controller logs a warning and cools
+until the next clock boundary or scheduled reoptimization, whichever comes
+first; missing solver dependencies and invalid inputs raise errors.
+
+Set `agent_specific.save_solver_diagnostics` to `true` to save each solve's
+inputs and scenario prices, plus the generated warm-start candidate, in a
+new temporary directory. The log gives the directory path. CSV files contain
+prices, decisions, temperatures and interpolation values; the warm-start plot
+labels whether SCIP found the candidate feasible and retained it. If a solve
+is not accepted but SCIP has a feasible incumbent, its trajectory and plot
+are saved as `unaccepted_incumbent`; `solve.json` records the status, gap,
+acceptance criteria and SCIP stopping gap. `scip.log` contains SCIP's presolve, search and
+termination output, including any warm-start constraint violations. The files
+persist until the temporary directory is cleaned up. Diagnostics are disabled
+by default and do not change the
+controller's solution-acceptance policy.
+
+### Synthetic price scenarios
+
+[`simulator.py`](../experiments/MILP_MPC/forecasting/simulator.py) deliberately
+uses **future realized prices** as the baseline for unknown hours. This is an
+oracle-backed controlled experiment, not a deployable forecast: future-price
+information leaks into every simulated scenario. The controller creates a
+scenario vintage at each daily 13:00 Europe/Berlin issue for D+2 and D+3, then
+reuses that vintage across optimizations until the next issue. It uses the
+latest applicable 13:00 vintage when an episode starts between issue times.
+The controller loads the hourly CSV once and passes it to the simulator,
+which returns the complete vintage from D 13:00 through the end of D+3,
+including the common published-price prefix. The CSV must cover that complete
+window even if the episode ends earlier; missing hours cause an error.
+The controller selects the needed cached hourly prices for each optimization.
+Before 13:00 local time on day D, each optimization horizon ends at the end
+of D+2; from 13:00 onward it ends at the end of D+3. If the episode deadline
+is earlier, the horizon ends at that deadline instead. Horizon length is
+derived from the active vintage and is not a fixed controller setting.
+
+`price_scenario_simulator` configures the number of equally weighted scenarios,
+random seed, `mae_EUR_per_kWh`, `jump_probability`, `jump_size_EUR_per_kWh`
+and `negative_price_policy`. Independent zero-mean Gaussian errors use
+standard deviation `mae_EUR_per_kWh * sqrt(pi/2)`. The configured MAE is the
+theoretical expected absolute Gaussian error **before** jumps and flooring,
+not a guarantee for a finite sample. Each unknown hour independently receives
+a jump with the configured probability and fixed magnitude, equally likely to
+be positive or negative. A deterministic seed is derived from the configured
+seed and issue date, so paths stay fixed within a vintage and change at the
+next daily issue.
+
+SCIP requires nonnegative prices. `floor_zero` logs and floors negative
+simulated gross prices, including negative published prices, whereas `reject`
+raises an error. Flooring changes the input and the actual realized FMU cost
+still uses the original historical price. The simulator accepts hourly net
+EUR/MWh or gross EUR/kWh reference data, and returns the forecasting
+provider's UTC-indexed `scenario_NNN` price table and `scenario`/`probability`
+table. Its provider-like positional inputs and output shapes ease a future
+switch, but it is not a drop-in provider replacement: the simulator needs
+realized prices and additional settings, while the forecaster needs its model
+and predictors and currently operates at 13:00. An adapter and corresponding
+controller input changes are required.

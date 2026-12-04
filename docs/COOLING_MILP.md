@@ -32,7 +32,7 @@ Temperature differences have the same numerical value in kelvin and Celsius.
 _For better numerical scaling, the solver's cooling-power variables are in kW;_
 the model exposes watt-valued expressions and the output remains in W.
 The corresponding configuration fields use SI-cased suffixes, for example
-`temperature_initial_K`, `beer_heat_capacity_J_per_kg_K`,
+`initial_temperature_K`, `beer_heat_capacity_J_per_kg_K`,
 `interval_durations_s`, `ambient_temperatures_K`, and
 `heat_transfer_UA_W_per_K`. `step_s` remains the uniform-interval duration
 for configurations that do not provide `interval_durations_s`.

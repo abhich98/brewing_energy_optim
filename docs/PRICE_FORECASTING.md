@@ -144,7 +144,7 @@ using the paths for decisions. A 10-path empirical 80% interval is coarse.
 ### Future Work
 
 - Currently, the predictor variables use mean of the trailing 24-hour for many features, instead try the values from the last day (D-1) directly.
-
+- Implement a baseline for comparison, such as a naive forecast using the published D+1 prices.
 
 ### Availability, timestamps and assumptions
 
