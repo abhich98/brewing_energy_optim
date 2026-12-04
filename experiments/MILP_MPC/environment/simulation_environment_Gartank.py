@@ -38,7 +38,6 @@ class Gartank(BaseEnvSim):
         V_Gaertank: float,
         h_Gaertank: float,
         ambient_file: str,
-        price_file: str,
         stop_at_target: bool = False,
         plot_results: bool = True,
         **kwargs: Any,
@@ -73,6 +72,7 @@ class Gartank(BaseEnvSim):
 
         self.min_temp_storage = min_temp_storage
         self.max_temp_storage = max_temp_storage
+        self.initial_temperature_K = temp_start_storage
         self.stop_at_target = stop_at_target
         self.plot_results = plot_results
         self.state_config = StateConfig(
@@ -102,22 +102,14 @@ class Gartank(BaseEnvSim):
         ).all():
             raise ValueError("Ambient data must cover every simulation timestamp with finite values.")
 
-        prices = pd.read_csv(self.path_scenarios / price_file, parse_dates=["datetime"])
-        prices = prices.set_index("datetime")["ENTSOE-DEU-LUX_Price"]
-        price_hours = expected.floor("h")
-        prices = prices.loc[(prices.index >= price_hours[0]) & (prices.index <= price_hours[-1])]
-        if not prices.index.is_unique or not prices.index.is_monotonic_increasing:
-            raise ValueError("Price timestamps within the episode must be unique and ordered.")
-        self.prices_EUR_per_kWh = prices.reindex(price_hours).to_numpy(dtype=float) / 1000
-        if not np.isfinite(self.prices_EUR_per_kWh).all():
-            raise ValueError("Historical prices must cover every simulation timestamp with finite values.")
-
     def reset(
         self, *, seed: int | None = None, options: dict[str, Any] | None = None
     ) -> tuple[np.ndarray, dict[str, Any]]:
         self.additional_state = {}
         self._episode_finished = False
         self.controller_metadata: dict[str, Any] = {}
+        self.realized_price_EUR_per_kWh: float | None = None
+        self.endpoint_price_EUR_per_kWh: float | None = None
         observations, info = super().reset(seed=seed, options=options)
         self.records: list[dict[str, Any]] = []
         self._rendered = False
@@ -128,7 +120,7 @@ class Gartank(BaseEnvSim):
             "cooling_on": None,
             "cooling_power_W": self.state["cooling_power"],
             "power_chiller_W": self.state["power_chiller"],
-            "price_EUR_per_kWh": self.prices_EUR_per_kWh[0],
+            "price_EUR_per_kWh": None,
             "energy_J": 0.0,
             "cost_EUR": 0.0,
             "controller_status": None,
@@ -146,6 +138,18 @@ class Gartank(BaseEnvSim):
     def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         if action.shape != (1,) or action[0] not in (0, 1):
             raise ValueError(f"Cooling action must be 0 or 1, got {action}.")
+        if (
+            self.realized_price_EUR_per_kWh is None
+            or self.endpoint_price_EUR_per_kWh is None
+            or not np.isfinite(self.realized_price_EUR_per_kWh)
+            or not np.isfinite(self.endpoint_price_EUR_per_kWh)
+        ):
+            raise ValueError("Controller must provide finite realized prices for each simulation step.")
+        if self.n_steps == 0:
+            self.records[0]["price_EUR_per_kWh"] = self.realized_price_EUR_per_kWh
+        price_EUR_per_kWh = self.endpoint_price_EUR_per_kWh
+        self.realized_price_EUR_per_kWh = None
+        self.endpoint_price_EUR_per_kWh = None
         self.additional_state = {}
         observations, reward, terminated, truncated, info = super().step(action)
         if terminated and self.n_steps < self.n_episode_steps:
@@ -154,7 +158,6 @@ class Gartank(BaseEnvSim):
         if not np.isfinite(observations).all() or not np.isfinite(power_W):
             raise ValueError(f"FMU returned non-finite values at step {self.n_steps}.")
         energy_J = power_W * self.sampling_time
-        price_EUR_per_kWh = self.prices_EUR_per_kWh[self.n_steps]
         self.records.append({
             "timestamp": self.scenario_time_begin + timedelta(seconds=self.n_steps * self.sampling_time),
             "storage_temperature_K": self.state["storage_temperature"],
@@ -168,6 +171,11 @@ class Gartank(BaseEnvSim):
             "controller_status": self.controller_metadata.get("status"),
             "predicted_temperature_next_K": self.controller_metadata.get("predicted_temperature_next_K"),
             "predicted_ambient_temperature_K": self.controller_metadata.get("predicted_ambient_temperature_K"),
+            "milestone_temperature_K": self.controller_metadata.get("milestone_temperature_K"),
+            "intermediate_tolerance_K": self.controller_metadata.get("intermediate_tolerance_K"),
+            "solver_gap_ratio": self.controller_metadata.get("solver_gap_ratio"),
+            "scenario_count": self.controller_metadata.get("scenario_count"),
+            "scenario_probabilities": self.controller_metadata.get("scenario_probabilities"),
         })
         if self.stop_at_target and self.state["storage_temperature"] <= self.min_temp_storage:
             terminated = True
@@ -175,6 +183,7 @@ class Gartank(BaseEnvSim):
         elif terminated or truncated:
             info["completion_reason"] = "deadline"
         if terminated or truncated:
+            self.records[-1]["completion_reason"] = info["completion_reason"]
             self._episode_finished = True
             self.render()
         return observations, reward, terminated, truncated, info
@@ -202,6 +211,8 @@ class Gartank(BaseEnvSim):
             "First target crossing: %s",
             reached["timestamp"].iloc[0] if not reached.empty else "not reached",
         )
+        if not reached.empty:
+            log.info("Target undershoot: %.4f K", max(0.0, self.min_temp_storage - reached["storage_temperature_K"].iloc[0]))
         if self.plot_results:
             self.render_plot(result)
         self._rendered = True

@@ -26,7 +26,7 @@ from controller.price_data import (
 )
 from cooling_model.milp import CoolingConfig
 from cooling_model.stochastic_milp import StochasticCoolingConfig
-from cooling_model.stochastic_milp_scip import SCIPStochasticCoolingOptimizer
+from cooling_model.stochastic_milp_scip import SCIPStochasticCoolingOptimizer, validate_solver_settings
 from forecasting import LOCAL_TZ
 from forecasting.simulator import price_scenarios, published_until
 
@@ -83,9 +83,13 @@ class StochasticCoolingController(RuleBased):
         temperature_deviation_threshold_K: float = 0.2,
         target_temperature_offset_K: float = 1.0,
         solver_time_limit_s: float = 60,
-        relative_gap: float = 0.05,
+        solver_relative_gap: float = 0.05,
+        solution_acceptance_criteria: str = "relative_gap",
+        save_solver_diagnostics: bool = False,
         **kwargs: Any,
     ) -> None:
+        if "relative_gap" in kwargs:
+            raise ValueError("Use solver_relative_gap and solution_acceptance_criteria instead of relative_gap.")
         super().__init__(policy=policy, env=env, verbose=verbose, **kwargs)
 
         if env.num_envs != 1:
@@ -95,8 +99,9 @@ class StochasticCoolingController(RuleBased):
             raise ValueError("Interval duration, reoptimization interval and solver time limit must be finite and positive.")
         if not all(isfinite(x) and x >= 0 for x in (temperature_deviation_threshold_K, target_temperature_offset_K)):
             raise ValueError("Temperature deviation and target temperature offset must be finite and nonnegative.")
-        if not isfinite(relative_gap) or not 0 <= relative_gap <= 1:
-            raise ValueError("relative_gap must be between zero and one.")
+        validate_solver_settings(solver_relative_gap, solution_acceptance_criteria)
+        if not isinstance(save_solver_diagnostics, bool):
+            raise ValueError("save_solver_diagnostics must be a boolean.")
 
         self.sampling_time = float(env.get_attr("sampling_time")[0])
         if not isfinite(self.sampling_time) or self.sampling_time <= 0:
@@ -110,7 +115,9 @@ class StochasticCoolingController(RuleBased):
         self.temperature_deviation_threshold_K = temperature_deviation_threshold_K
         self.target_temperature_offset_K = target_temperature_offset_K
         self.solver_time_limit_s = solver_time_limit_s
-        self.relative_gap = relative_gap
+        self.solver_relative_gap = solver_relative_gap
+        self.solution_acceptance_criteria = solution_acceptance_criteria
+        self.save_solver_diagnostics = save_solver_diagnostics
         self.optim_model_parameters = dict(cooling_milp)
         self.price_simulator_parameters = dict(price_scenario_simulator)
 
@@ -369,9 +376,7 @@ class StochasticCoolingController(RuleBased):
             ambient_temperatures_K=[ambient_temperature] * len(durations),
             **parameters,
         )
-        print("Number of first-stage intervals:", first_stage_length)
-        print("Scenarios start:", scenarios.index.min())
-        print("Scenarios end:", scenarios.index.max())
+
         config = StochasticCoolingConfig(
             physical=physical,
             prices_EUR_per_kWh=[scenarios[name].tolist() for name in scenarios.columns],
@@ -383,7 +388,9 @@ class StochasticCoolingController(RuleBased):
         optimizer = SCIPStochasticCoolingOptimizer(
             config,
             time_limit_s=self.solver_time_limit_s,
-            relative_gap=self.relative_gap,
+            relative_gap=self.solver_relative_gap,
+            solution_acceptance_criteria=self.solution_acceptance_criteria,
+            save_diagnostics=self.save_solver_diagnostics,
         )
         result = optimizer.solve(optimizer.build())
 
