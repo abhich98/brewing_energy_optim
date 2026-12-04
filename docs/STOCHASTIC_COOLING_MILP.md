@@ -1,10 +1,13 @@
-# Native SCIP stochastic cooling MILP
+# Stochastic cooling MILP
 
 This document describes the native SCIP formulation in
-[`stochastic_cooling_scip.py`](../experiments/MILP_MPC/cooling_model/stochastic_cooling_scip.py).
+[`stochastic_milp_scip.py`](../experiments/MILP_MPC/cooling_model/stochastic_milp_scip.py).
 The native SCIP model is a standalone prediction and optimization model: it does not call the FMU,
 generate forecasts, calculate milestones, or implement an MPC controller.
-
+For closed-loop FMU operation, see
+[`STOCHASTIC_COOLING_CONTROLLER.md`](./STOCHASTIC_COOLING_CONTROLLER.md).
+The oracle-backed scenario simulator is described in
+[`PRICE_FORECASTING.md`](./PRICE_FORECASTING.md).
 ## Indices and inputs
 
 Let $s=0,\ldots,S-1$ index price scenarios, $t=0,\ldots,N-1$ index
@@ -374,156 +377,9 @@ scenario and interval with prices, temperatures, cooling power, energy and
 cost. A rejected solution writes only the summary and exits with an error.
 The runner does not execute or compare an FMU trajectory.
 
-## Closed-loop stochastic MPC with simulated scenarios
+## Closed-loop controller
 
-[`run_stochastic_milp_mpc.py`](../experiments/MILP_MPC/run_stochastic_milp_mpc.py)
-runs the SCIP controller against the Gärtank FMU. Configure it in
-[`stochastic_milp_mpc.json`](../experiments/MILP_MPC/config/stochastic_milp_mpc.json):
-
-```bash
-uv run python experiments/MILP_MPC/run_stochastic_milp_mpc.py
-```
-
-Set `paths.relpath_scenarios` to a directory containing the configured ambient
-and price CSV files; the example currently uses an absolute local path. Set
-`agent_specific.price_file` to the gross-price CSV. The controllers load and
-validate prices; the environment receives the current and next-step realized
-prices from the controller for trajectory and cost reporting. Episode start
-and end are set by `scenario_time_begin` and `scenario_time_end`.
-The episode uses naive Europe/Berlin local timestamps. Episodes crossing a
-daylight-saving transition are explicitly rejected because the FMU's naive
-clock cannot represent the missing or repeated local hour reliably.
-
-The controller checks the measured target at every FMU step. It replans when
-temperature deviates from the linearly interpolated prediction by more than
-`temperature_deviation_threshold_K`, or when a new scenario vintage appears.
-Additionally, an accepted but suboptimal solve or a solve with no accepted
-solution is retried after `reoptimization_after` completed clock-hour MPC
-intervals. A proven-optimal solve is not retried on that timer. Only an
-accepted SCIP result with status `optimal` is classified as proven optimal;
-accepted results with statuses such as `gaplimit` or `timelimit` are
-suboptimal. A solve may begin inside a clock hour; the partial first interval
-counts as one completed interval. For example, from 23:15, a retry after two
-intervals occurs at 01:00. `reoptimization_after` must be a positive integer,
-and `interval_duration_s` must be 3600.
-
-The first stage comprises all intervals whose start is before the cached
-vintage's exclusive publication boundary, up to the end of the optimization
-horizon. Its length is recalculated at each solve; it is not a fixed controller
-setting. Only these shared actions are retained for execution, never
-scenario-specific recourse actions. Unexpected exhaustion of an accepted
-shared plan raises an error instead of executing a recourse action. At every
-solve, ambient temperature is held
-at the latest measurement throughout the prediction horizon, and the same
-estimate is used for every price scenario. Actual ambient temperature varies
-in the FMU, so this simplification can cause temperature prediction error.
-Reoptimization refreshes the estimate; it is not an ambient forecast.
-
-Solver options are grouped under `agent_specific.solver`, using the optimizer's
-parameter names. Its controller defaults are `time_limit_s: 60`,
-`relative_gap: 0.05`, `solution_acceptance_criteria: "relative_gap"`,
-`save_diagnostics: false`, and `use_heuristic_start: true`. This dictionary
-is separate from `cooling_milp.solver_name`, which is a shared physical-model field.
-Use `solver_name` instead of the former `solver` name in `cooling_milp`;
-previous flat solver options must be moved into the dictionary.
-
-The example controller config uses `"solution_acceptance_criteria":
-"warm_start_retained"` and `"relative_gap": 0.05`: SCIP can stop early at a 5% gap, but an
-otherwise eligible incumbent is also accepted at the time limit with a larger
-or unavailable gap. Use `"relative_gap"` to require a proven bound.
-
-Planning uses the cached price for each interval's starting clock hour,
-including partial-hour intervals. Actual FMU cost reporting instead uses the
-realized price at the end of each simulation step, so predicted and reported
-costs may differ at hourly boundaries.
-
-For an intermediate horizon, the witness threshold is
-`max(target, curve)`, where the curve is the fourth-power milestone evaluated
-at the horizon endpoint's fraction of the episode. For a horizon reaching
-the deadline, the threshold is the physical target; the controller sets the
-model's target tolerance to zero. If the intermediate milestone is already
-at or above the observed temperature, the current `CoolingConfig` validation
-rejects the solve even though the initial state would satisfy the milestone.
-The controller stops cooling once the measured temperature reaches the
-physical target, and the environment can end early with `stop_at_target`.
-The deadline threshold does **not** guarantee the FMU actually reaches the
-physical target, due to model mismatch. When SCIP has no accepted solution,
-the controller logs a warning and keeps cooling until a scheduled retry or a
-new vintage; missing solver dependencies and invalid inputs raise errors.
-
-On episode completion, results are written alongside one another:
-
-- `<run_name>_trajectory.csv` has one row per environment step (`env_step`),
-  including the initial state, and a `deadline` or `target_reached` completion
-  reason. A subsequent row identifies the `solve_id` and `mpc_interval` used
-  for the action preceding that row's state.
-- `<run_name>_solves.csv` has one row per solve, including its trigger,
-  solver status, `solution_quality`, acceptance, gap, bounds and retry step.
-- `<run_name>_mpc_plan.csv` has one row per scenario and predicted MPC interval
-  for accepted solves, including timestamps, prices, actions and temperatures.
-  Rejected solves have no plan rows. The solve and plan files are written when
-  at least one solve was recorded.
-
-Solve IDs start at 1 for each episode, and MPC interval indices start at 0 for
-each solve. `predicted_temperature_at_mpc_interval_end_K` refers to the next
-MPC boundary, not the next FMU step; `predicted_temperature_next_K` remains as
-a compatibility alias. Files are saved on normal episode completion, not for
-an interrupted episode.
-
-Set `agent_specific.solver.save_diagnostics` to `true` to save each solve's
-inputs and scenario prices, plus the generated warm-start candidate, in a
-new temporary directory. The log gives the directory path. CSV files contain
-prices, decisions, temperatures and interpolation values; the warm-start plot
-labels whether SCIP found the candidate feasible and retained it. When SCIP
-has a feasible incumbent, its trajectory and plot are saved as
-`unaccepted_incumbent`, whether or not the solve is accepted; the plot states
-its acceptance status. Their CSV interval column is
-`mpc_interval`. `solve.json` records the actual gap as `relative_gap` and the
-configured SCIP stopping gap as `solver_relative_gap`, along with the status
-and acceptance criteria. `scip.log` contains SCIP's presolve, search and
-termination output, including any warm-start constraint violations. The files
-persist until the temporary directory is cleaned up. Diagnostics are disabled
-by default and do not change the
-controller's solution-acceptance policy.
-
-### Synthetic price scenarios
-
-[`simulator.py`](../experiments/MILP_MPC/forecasting/simulator.py) deliberately
-uses **future realized prices** as the baseline for unknown hours. This is an
-oracle-backed controlled experiment, not a deployable forecast: future-price
-information leaks into every simulated scenario. The controller creates a
-scenario vintage at each daily 13:00 Europe/Berlin issue for D+2 and D+3, then
-reuses that vintage across optimizations until the next issue. It uses the
-latest applicable 13:00 vintage when an episode starts between issue times.
-The controller loads the hourly CSV once and passes it to the simulator,
-which returns the complete vintage from D 13:00 through the end of D+3,
-including the common published-price prefix. The CSV must cover that complete
-window even if the episode ends earlier; missing hours cause an error.
-The controller selects the needed cached hourly prices for each optimization.
-Before 13:00 local time on day D, each optimization horizon ends at the end
-of D+2; from 13:00 onward it ends at the end of D+3. If the episode deadline
-is earlier, the horizon ends at that deadline instead. Horizon length is
-derived from the active vintage and is not a fixed controller setting.
-
-`price_scenario_simulator` configures the number of equally weighted scenarios,
-random seed, `mae_EUR_per_kWh`, `jump_probability`, `jump_size_EUR_per_kWh`
-and `negative_price_policy`. Independent zero-mean Gaussian errors use
-standard deviation `mae_EUR_per_kWh * sqrt(pi/2)`. The configured MAE is the
-theoretical expected absolute Gaussian error **before** jumps and flooring,
-not a guarantee for a finite sample. Each unknown hour independently receives
-a jump with the configured probability and fixed magnitude, equally likely to
-be positive or negative. A deterministic seed is derived from the configured
-seed and issue date, so paths stay fixed within a vintage and change at the
-next daily issue.
-
-SCIP requires nonnegative prices. `floor_zero` logs and floors negative
-simulated gross prices, including negative published prices, whereas `reject`
-raises an error. Flooring changes the input and the actual realized FMU cost
-still uses the original historical price. The simulator accepts hourly net
-EUR/MWh or gross EUR/kWh reference data, and returns the forecasting
-provider's UTC-indexed `scenario_NNN` price table and `scenario`/`probability`
-table. Its provider-like positional inputs and output shapes ease a future
-switch, but it is not a drop-in provider replacement: the simulator needs
-realized prices and additional settings, while the forecaster needs its model
-and predictors and currently operates at 13:00. An adapter and corresponding
-controller input changes are required.
+The FMU-backed controller and its price-vintage lifecycle are documented in
+[`STOCHASTIC_COOLING_CONTROLLER.md`](./STOCHASTIC_COOLING_CONTROLLER.md).
+The oracle-backed scenario simulator is described in
+[`PRICE_FORECASTING.md`](./PRICE_FORECASTING.md).

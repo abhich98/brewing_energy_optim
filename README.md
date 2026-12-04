@@ -61,6 +61,7 @@ The bundled FMU includes a Linux binary as well as a Windows binary.
 - PLANS [1](PLAN.md) and [2](docs/PLAN2.md) 
 - [Cooling Model](docs/COOLING_MILP.md)
 - [Stochastic Cooling MILP](docs/STOCHASTIC_COOLING_MILP.md)
+- [Stochastic Cooling Controller](docs/STOCHASTIC_COOLING_CONTROLLER.md)
 - [Price Forecasting](docs/PRICE_FORECASTING.md)
 
 

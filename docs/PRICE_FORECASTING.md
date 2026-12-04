@@ -196,3 +196,55 @@ prices that fall inside that interval. Comparing the two indicates whether
 the intervals are calibrated on the evaluated data; coverage below the target
 suggests intervals are too narrow, while higher coverage may indicate wider
 intervals than necessary.
+
+## Oracle-backed synthetic scenarios for controller runs
+
+The stochastic MPC controller does not currently call the trained forecaster
+or the bootstrapping provider described above. It calls
+[`forecasting/simulator.py`](../experiments/MILP_MPC/forecasting/simulator.py),
+which makes controlled, oracle-backed perturbations of realized prices. This
+is useful for testing the stochastic optimizer and controller, but is **not a
+deployable forecast**: future realized prices form the baseline of the
+unpublished scenario segment.
+
+The controller loads the historical gross hourly price series once and calls
+the simulator at 13:00 Europe/Berlin for each daily issue. It uses the latest
+applicable issue vintage at startup, then reuses each vintage until the next
+13:00 issue. The simulator returns hourly UTC-indexed values from 13:00 on
+issue day D through the end of D+3, exclusive of the following midnight. For
+a 13:00 issue, the common published-price prefix extends to midnight at the
+start of D+2 (`published_until`); scenario variation is applied from D+2
+through D+3. This boundary comes from
+[`published_until()`](../experiments/MILP_MPC/forecasting/simulator.py), not
+from an assumed fixed count of first-stage intervals. The reference CSV must
+cover the complete vintage even when the FMU episode ends earlier.
+
+For each unknown hour and scenario, the simulator adds independent,
+zero-mean Gaussian noise with standard deviation
+`mae_EUR_per_kWh * sqrt(pi/2)` to the realized gross price. This makes the
+configured MAE the expected absolute Gaussian error before jumps and price
+flooring, not a guarantee of finite-sample error. Independently, with
+`jump_probability`, it adds a jump of magnitude `jump_size_EUR_per_kWh` with
+equal probability of either sign. Published hours are copied identically
+across scenarios. Scenario probabilities are equal.
+
+The controller passes `price_basis="gross"` and zero surcharge and VAT, so
+the simulator does not convert or re-tariff the gross historical prices.
+`negative_price_policy` applies to the complete returned table, including
+published prices: `floor_zero` logs and clips negative prices to zero, while
+`reject` raises an error. When flooring is used, the FMU's reported operating
+cost still uses the original historical endpoint prices, not the clipped
+scenario input.
+
+The controller's `price_scenario_simulator` configuration contains
+`n_scenarios`, `seed`, `mae_EUR_per_kWh`, `jump_probability`,
+`jump_size_EUR_per_kWh`, and `negative_price_policy`. A deterministic
+issue-specific seed is derived from the configured seed and issue date; the
+paths remain stable within that vintage and change at the next daily issue.
+The output uses the same general shape as the forecasting provider—scenario
+columns named `scenario_NNN` and a table with `scenario` and `probability`
+columns—but the simulator is not a drop-in replacement for the forecaster.
+It requires realized future prices and uses a different uncertainty method.
+See the [stochastic controller documentation](./STOCHASTIC_COOLING_CONTROLLER.md)
+for how the controller caches vintages, chooses the shared first stage, and
+sets its optimization horizon.
