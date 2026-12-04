@@ -82,20 +82,40 @@ class StochasticCoolingController(RuleBased):
         reoptimization_after: int = 1,
         temperature_deviation_threshold_K: float = 0.2,
         target_temperature_offset_K: float = 1.0,
-        solver_time_limit_s: float = 60,
-        solver_relative_gap: float = 0.05,
-        solution_acceptance_criteria: str = "relative_gap",
-        save_solver_diagnostics: bool = False,
+        solver: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        if "relative_gap" in kwargs:
-            raise ValueError("Use solver_relative_gap and solution_acceptance_criteria instead of relative_gap.")
+        legacy_options = {
+            "relative_gap", "solver_time_limit_s", "solver_relative_gap",
+            "solution_acceptance_criteria", "save_solver_diagnostics", "use_heuristic_start",
+        } & kwargs.keys()
+        if legacy_options:
+            raise ValueError(f"Move solver options into the solver dictionary: {sorted(legacy_options)}.")
         super().__init__(policy=policy, env=env, verbose=verbose, **kwargs)
 
         if env.num_envs != 1:
             raise ValueError("StochasticCoolingController requires exactly one environment.")
-        values = (interval_duration_s, solver_time_limit_s)
-        if not all(isfinite(x) and x > 0 for x in values):
+        if solver is not None and not isinstance(solver, Mapping):
+            raise ValueError("solver must be a dictionary of solver options.")
+        self.solver_options: dict[str, Any] = {
+            "time_limit_s": 60,
+            "relative_gap": 0.05,
+            "solution_acceptance_criteria": "relative_gap",
+            "save_diagnostics": False,
+            "use_heuristic_start": True,
+        }
+        if solver is not None:
+            unknown_options = solver.keys() - self.solver_options.keys()
+            if unknown_options:
+                raise ValueError(f"Unknown solver options: {sorted(unknown_options)}.")
+            self.solver_options.update(solver)
+
+        time_limit_s = self.solver_options["time_limit_s"]
+        if (
+            not isfinite(interval_duration_s) or interval_duration_s <= 0
+            or not isinstance(time_limit_s, (int, float)) or isinstance(time_limit_s, bool)
+            or not isfinite(time_limit_s) or time_limit_s <= 0
+        ):
             raise ValueError("Interval duration and solver time limit must be finite and positive.")
         if not np.isclose(interval_duration_s, 3600):
             raise ValueError("MPC intervals must use the configured clock-hour duration of 3600 seconds.")
@@ -107,9 +127,13 @@ class StochasticCoolingController(RuleBased):
             raise ValueError("reoptimization_after must be a positive number of whole MPC intervals.")
         if not all(isfinite(x) and x >= 0 for x in (temperature_deviation_threshold_K, target_temperature_offset_K)):
             raise ValueError("Temperature deviation and target temperature offset must be finite and nonnegative.")
-        validate_solver_settings(solver_relative_gap, solution_acceptance_criteria)
-        if not isinstance(save_solver_diagnostics, bool):
-            raise ValueError("save_solver_diagnostics must be a boolean.")
+        validate_solver_settings(
+            self.solver_options["relative_gap"], self.solver_options["solution_acceptance_criteria"]
+        )
+        if not isinstance(self.solver_options["save_diagnostics"], bool):
+            raise ValueError("save_diagnostics must be a boolean.")
+        if not isinstance(self.solver_options["use_heuristic_start"], bool):
+            raise ValueError("use_heuristic_start must be a boolean.")
 
         self.env_step_duration_s = float(env.get_attr("sampling_time")[0])
         if not isfinite(self.env_step_duration_s) or self.env_step_duration_s <= 0:
@@ -117,10 +141,8 @@ class StochasticCoolingController(RuleBased):
         self.retry_after_mpc_intervals = reoptimization_after
         self.temperature_deviation_threshold_K = temperature_deviation_threshold_K
         self.target_temperature_offset_K = target_temperature_offset_K
-        self.solver_time_limit_s = solver_time_limit_s
-        self.solver_relative_gap = solver_relative_gap
-        self.solution_acceptance_criteria = solution_acceptance_criteria
-        self.save_solver_diagnostics = save_solver_diagnostics
+        # Cooling decisions per scenario from the last accepted solve, keyed by interval end env step.
+        self._previous_plan: dict[int, list[int]] = {}
         self.optim_model_parameters = dict(cooling_milp)
         self.price_simulator_parameters = dict(price_scenario_simulator)
 
@@ -263,6 +285,7 @@ class StochasticCoolingController(RuleBased):
             self._plan_actions = []
             self._interval_end_env_steps = []
             self._plan_temperatures = []
+            self._previous_plan = {}
 
         self._last_env_step = env_step
         temperature = float(observation[self.temperature_index])
@@ -407,12 +430,23 @@ class StochasticCoolingController(RuleBased):
             deadline_state=deadline_state,
         )
 
+        # Replay the last accepted plan (matched by interval end step) as a warm start.
+        previous_actions = None
+        if self.solver_options["use_heuristic_start"] and self._previous_plan:
+            previous_actions = [
+                [
+                    self._previous_plan[end][s] if end in self._previous_plan else None
+                    for end in interval_end_env_steps
+                ]
+                for s in range(len(config.probabilities))
+            ]
+            if all(action is None for row in previous_actions for action in row):
+                previous_actions = None
+
         optimizer = SCIPStochasticCoolingOptimizer(
             config,
-            time_limit_s=self.solver_time_limit_s,
-            relative_gap=self.solver_relative_gap,
-            solution_acceptance_criteria=self.solution_acceptance_criteria,
-            save_diagnostics=self.save_solver_diagnostics,
+            previous_actions=previous_actions,
+            **self.solver_options,
         )
         result = optimizer.solve(optimizer.build())
 
@@ -464,6 +498,10 @@ class StochasticCoolingController(RuleBased):
         # Keep only common first-stage decisions; recourse actions remain
         # predictions and are never applied before the next re-optimization.
         self._plan_actions = [float(action) for action in result.cooling_on[0][:first_stage_length]]
+        self._previous_plan = {
+            end: [result.cooling_on[s][i] for s in range(len(probabilities))]
+            for i, end in enumerate(interval_end_env_steps)
+        }
         self._interval_end_env_steps = interval_end_env_steps[:first_stage_length]
         self._plan_temperatures = result.temperature_K[0][:first_stage_length + 1]
         self.action = self._plan_actions[0]

@@ -132,11 +132,11 @@ class MILPController(RuleBased):
         # Extract and validate MILP model parameters.
         model_parameters = dict(cooling_milp)
 
-        self.solver = model_parameters.get("solver")
-        if not isinstance(self.solver, str) or not self.solver:
+        self.solver_name = model_parameters.get("solver_name")
+        if not isinstance(self.solver_name, str) or not self.solver_name:
             raise ValueError("cooling_milp must define a nonempty solver name.")
-        if not SolverFactory(self.solver).available(exception_flag=False):
-            raise RuntimeError(f"MILP solver {self.solver!r} is not available.")
+        if not SolverFactory(self.solver_name).available(exception_flag=False):
+            raise RuntimeError(f"MILP solver {self.solver_name!r} is not available.")
 
         try:
             breakpoint_res = float(
@@ -313,11 +313,11 @@ class MILPController(RuleBased):
         try:
             try:
                 result = solve_model(
-                    model, config.solver, time_limit_s=self.solver_time_limit_s
+                    model, config.solver_name, time_limit_s=self.solver_time_limit_s
                 )
             except ApplicationError as exc:
                 if config.piecewise_representation != "SOS2" or not SolverFactory(
-                    config.solver
+                    config.solver_name
                 ).available(exception_flag=False):
                     raise
                 log.warning(
@@ -332,10 +332,10 @@ class MILPController(RuleBased):
                 if remaining_time <= 0:
                     raise RuntimeError("Solver time limit expired before the CC retry.")
                 result = solve_model(
-                    model, config.solver, time_limit_s=remaining_time
+                    model, config.solver_name, time_limit_s=remaining_time
                 )
         except (ApplicationError, RuntimeError) as exc:
-            if not SolverFactory(config.solver).available(exception_flag=False):
+            if not SolverFactory(config.solver_name).available(exception_flag=False):
                 raise
             self.action = 1.0
             self.metadata = {

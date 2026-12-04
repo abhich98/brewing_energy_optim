@@ -122,7 +122,7 @@ def build_config(config: dict, prices: ScenarioPrices) -> StochasticCoolingConfi
     physical = CoolingConfig(
         **config["physical"],
         prices_EUR_per_kWh=prices.gross_EUR_per_kWh["scenario_000"].tolist(),
-        solver="scip",
+        solver_name="scip",
         interval_durations_s=[3600.0] * n,
     )
     return StochasticCoolingConfig(

@@ -43,7 +43,7 @@
             "beer_density_kg_per_m3": 1040,
             "beer_heat_capacity_J_per_kg_K": 3770,
             "eer": 4.35,
-            "solver": "scip",
+            "solver_name": "scip",
             "heat_transfer_UA_W_per_K": 84.0505,
             "piecewise_representation": "SOS2"
         }

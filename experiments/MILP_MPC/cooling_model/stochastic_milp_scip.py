@@ -218,8 +218,13 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         solution_acceptance_criteria: str = "relative_gap",
         use_heuristic_start: bool = True,
         save_diagnostics: bool = False,
+        previous_actions: Sequence[Sequence[int | None]] | None = None,
     ) -> None:
-        """Configure the model, solver limit, gap threshold, and optional start."""
+        """Configure the model, solver limit, gap threshold, and optional start.
+
+        ``previous_actions[s][t]`` optionally holds an earlier plan's cooling decision
+        (``None`` if unknown) and is tried as the warm start before the heuristic one.
+        """
 
         if time_limit_s is not None and (not math.isfinite(time_limit_s) or time_limit_s <= 0):
             raise ValueError("Solver time limit must be finite and positive.")
@@ -235,6 +240,7 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         self.solution_acceptance_criteria = solution_acceptance_criteria
         self.use_heuristic_start = use_heuristic_start
         self.save_diagnostics = save_diagnostics
+        self.previous_actions = previous_actions
 
     def build(self) -> SCIPCoolingModel:
         """Construct a native SCIP model with SOS2 or CC capacity interpolation."""
@@ -369,9 +375,16 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         return SCIPCoolingModel(problem, temperature, witness, cooling, capacity, power, weights, segments)
 
     def add_heuristic_start(
-        self, model: SCIPCoolingModel, diagnostics: SCIPDiagnostics | None = None
+        self,
+        model: SCIPCoolingModel,
+        diagnostics: SCIPDiagnostics | None = None,
+        previous_actions: Sequence[Sequence[int | None]] | None = None,
     ) -> bool:
-        """Submit a price-aware two-stage trajectory after SCIP verifies feasibility."""
+        """Submit a warm-start trajectory after SCIP verifies feasibility.
+
+        Decisions come from ``previous_actions`` where known, else from the price-aware
+        heuristic. If the previous-plan candidate is infeasible, the heuristic alone is retried.
+        """
         config = self.config
         physical = config.physical
         points = physical.temperature_breakpoints_K
@@ -408,6 +421,10 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
             for interval in range(n):
                 segment, fraction, capacity = _interpolate_capacity(temperature, points, capacities)
                 cooling_on = interval in first_stage_cooling if interval < first_stage else interval in scenario_intervals
+                # Shared first-stage decisions must be identical across scenarios.
+                source = 0 if interval < first_stage else scenario
+                if previous_actions is not None and previous_actions[source][interval] is not None:
+                    cooling_on = bool(previous_actions[source][interval])
 
                 if interval >= target_stage_end:
                     off_temperature = _next_temperature(
@@ -471,6 +488,9 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
             if diagnostics is not None and candidate is not None:
                 diagnostics.write_trajectory("warm_start", candidate, "Warm start: rejected (infeasible)")
                 diagnostics.write_status("warm_start", {"feasible": False, "retained": False})
+            if previous_actions is not None:
+                logger.warning("SCIP rejected the previous-plan warm start; computing a new heuristic warm start.")
+                return self.add_heuristic_start(model, diagnostics)
             logger.warning("SCIP rejected the price-aware warm start; candidate constraint violations are printed above.")
             return False
 
@@ -499,7 +519,10 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                 problem.setLogfile(None)
                 raise OSError(f"SCIP could not create its diagnostic log at {log_path}.")
         try:
-            warm_start = self.add_heuristic_start(model, diagnostics) if self.use_heuristic_start else False
+            warm_start = (
+                self.add_heuristic_start(model, diagnostics, self.previous_actions)
+                if self.use_heuristic_start else False
+            )
             if diagnostics is not None and not self.use_heuristic_start:
                 diagnostics.write_status("warm_start", {"generated": False})
             problem.optimize()
@@ -517,7 +540,10 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         # The warm-start policy requires a retained candidate and a normal solver outcome.
         limit_statuses = {"gaplimit", "timelimit", "nodelimit", "stallnodelimit", "totalnodelimit"}
         if self.solution_acceptance_criteria == "warm_start_retained":
-            accepted = solution is not None and warm_start and status in limit_statuses | {"optimal"}
+            # An optimal solution never depends on the warm start; limit stops need a retained start.
+            accepted = solution is not None and (
+                status == "optimal" or (warm_start and status in limit_statuses)
+            )
         else:
             # acceptance_criteria: "relative_gap"
             accepted = solution is not None and (
@@ -536,11 +562,12 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                 "solution_acceptance_criteria": self.solution_acceptance_criteria,
                 "solver_relative_gap": self.relative_gap,
             })
-            if not accepted and solution is not None:
+            if solution is not None:
                 candidate = diagnostics.trajectory(model, solution)
                 diagnostics.write_trajectory(
-                    "unaccepted_incumbent", candidate,
-                    f"Feasible incumbent: not accepted (status={status}, gap={gap:.4g})",
+                    f"{'accepted' if accepted else 'unaccepted'}_{'optimal_solution' if status == 'optimal' else 'incumbent_solution'}",
+                    candidate,
+                    f"Feasible incumbent: {'accepted' if accepted else 'not accepted'} (status={status}, gap={gap:.4g})",
                 )
 
         if not accepted:

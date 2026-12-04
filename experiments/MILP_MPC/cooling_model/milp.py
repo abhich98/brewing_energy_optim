@@ -38,7 +38,7 @@ class CoolingConfig:
     beer_heat_capacity_J_per_kg_K: float
     eer: float
     prices_EUR_per_kWh: list[float]
-    solver: str
+    solver_name: str
     interval_durations_s: list[float] = field(default_factory=list)
     ambient_temperatures_K: list[float] = field(default_factory=list)
     heat_transfer_UA_W_per_K: float = 0.0
@@ -89,7 +89,7 @@ class CoolingConfig:
 
         if self.piecewise_representation not in ("SOS2", "CC"):
             raise ValueError("Piecewise representation must be 'SOS2' or 'CC'.")
-        if not self.solver:
+        if not self.solver_name:
             raise ValueError("A solver name is required.")
 
     @classmethod
@@ -297,4 +297,4 @@ class DeterministicCoolingOptimizer(BaseCoolingOptimizer[ConcreteModel]):
 
     def solve(self, model: ConcreteModel):
         """Solve using the existing deterministic solver policy."""
-        return solve_model(model, self.config.solver, time_limit_s=self.time_limit_s)
+        return solve_model(model, self.config.solver_name, time_limit_s=self.time_limit_s)

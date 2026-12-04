@@ -151,4 +151,4 @@ class StochasticCoolingOptimizer(BaseCoolingOptimizer[ConcreteModel]):
 
     def solve(self, model: ConcreteModel):
         """Solve using the existing proven-optimal deterministic solver policy."""
-        return solve_model(model, self.config.physical.solver, time_limit_s=self.time_limit_s)
+        return solve_model(model, self.config.physical.solver_name, time_limit_s=self.time_limit_s)

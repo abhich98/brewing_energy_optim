@@ -279,10 +279,10 @@ Temperature is evaluated only at interval boundaries.
 capacity function; their modules import Pyomo even though the optimizer builds
 and solves a native SCIP model. Both
 `SOS2` and a binary convex-combination (`CC`) piecewise representation are
-supported. The `physical.solver` field is validated by the shared configuration
+supported. The `physical.solver_name` field is validated by the shared configuration
 but does not select the SCIP backend.
 
-Construct the optimizer with `solver_relative_gap=0.05` and
+Construct the optimizer with `relative_gap=0.05` and
 `solution_acceptance_criteria="relative_gap"` by default, optionally set
 `time_limit_s`, build the model and call `solve(model)`. The returned
 `SCIPCoolingResult` includes the SCIP status, whether the result was accepted,
@@ -314,19 +314,17 @@ Disable it with `use_heuristic_start=False`.
 `solution_acceptance_criteria` selects one of two policies:
 
 - `"relative_gap"` accepts a feasible optimal solution, or an incumbent with
-  finite bound and gap no greater than `solver_relative_gap` after `gaplimit`,
+  finite bound and gap no greater than `relative_gap` after `gaplimit`,
   `timelimit`, `nodelimit`, `stallnodelimit`, or `totalnodelimit`.
-- `"warm_start_retained"` accepts the best feasible incumbent regardless of its
-  bound or gap, provided SCIP retained the warm start and terminates with one of
-  those statuses or `optimal`. Otherwise the result is rejected, including an
-  optimal result without a retained warm start. The incumbent is no worse than
-  the warm start for the model's objective, but its actual optimality and
-  physical performance are not guaranteed.
+- `"warm_start_retained"` accepts a proven-optimal solution, or the best
+  feasible incumbent after one of those limit statuses regardless of its bound
+  or gap, provided SCIP retained the warm start. An accepted incumbent after a
+  limit is no worse than the warm start for the model's objective, but its
+  actual optimality and physical performance are not guaranteed.
 
-`solver_relative_gap` controls SCIP's stopping gap in both modes and must be
+`relative_gap` controls SCIP's stopping gap in both modes and must be
 finite between 0 and 1. In `"relative_gap"` mode it is also the acceptance
-threshold. The previous `relative_gap` input must be replaced with these settings.
-An optional positive finite `time_limit_s` sets SCIP's time limit. Rejected
+threshold. An optional positive finite `time_limit_s` sets SCIP's time limit. Rejected
 results contain no objective or trajectories.
 
 The native SCIP tests cover interpolation, recourse, duration-dependent
@@ -397,22 +395,40 @@ daylight-saving transition are explicitly rejected because the FMU's naive
 clock cannot represent the missing or repeated local hour reliably.
 
 The controller checks the measured target at every FMU step. It replans when
-the configured elapsed reoptimization interval has passed, when temperature
-deviates from the linearly interpolated prediction by more than
-`temperature_deviation_threshold_K`, or when its shared plan ends. A solve
-may therefore begin inside a clock hour; the first interval is partial.
+temperature deviates from the linearly interpolated prediction by more than
+`temperature_deviation_threshold_K`, or when a new scenario vintage appears.
+Additionally, an accepted but suboptimal solve or a solve with no accepted
+solution is retried after `reoptimization_after` completed clock-hour MPC
+intervals. A proven-optimal solve is not retried on that timer. Only an
+accepted SCIP result with status `optimal` is classified as proven optimal;
+accepted results with statuses such as `gaplimit` or `timelimit` are
+suboptimal. A solve may begin inside a clock hour; the partial first interval
+counts as one completed interval. For example, from 23:15, a retry after two
+intervals occurs at 01:00. `reoptimization_after` must be a positive integer,
+and `interval_duration_s` must be 3600.
+
 The first stage comprises all intervals whose start is before the cached
 vintage's exclusive publication boundary, up to the end of the optimization
 horizon. Its length is recalculated at each solve; it is not a fixed controller
 setting. Only these shared actions are retained for execution, never
-scenario-specific recourse actions. At every solve, ambient temperature is held
+scenario-specific recourse actions. Unexpected exhaustion of an accepted
+shared plan raises an error instead of executing a recourse action. At every
+solve, ambient temperature is held
 at the latest measurement throughout the prediction horizon, and the same
 estimate is used for every price scenario. Actual ambient temperature varies
 in the FMU, so this simplification can cause temperature prediction error.
 Reoptimization refreshes the estimate; it is not an ambient forecast.
 
+Solver options are grouped under `agent_specific.solver`, using the optimizer's
+parameter names. Its controller defaults are `time_limit_s: 60`,
+`relative_gap: 0.05`, `solution_acceptance_criteria: "relative_gap"`,
+`save_diagnostics: false`, and `use_heuristic_start: true`. This dictionary
+is separate from `cooling_milp.solver_name`, which is a shared physical-model field.
+Use `solver_name` instead of the former `solver` name in `cooling_milp`;
+previous flat solver options must be moved into the dictionary.
+
 The example controller config uses `"solution_acceptance_criteria":
-"warm_start_retained"` and `"solver_relative_gap": 0.05`: SCIP can stop early at a 5% gap, but an
+"warm_start_retained"` and `"relative_gap": 0.05`: SCIP can stop early at a 5% gap, but an
 otherwise eligible incumbent is also accepted at the time limit with a larger
 or unavailable gap. Use `"relative_gap"` to require a proven bound.
 
@@ -431,20 +447,40 @@ rejects the solve even though the initial state would satisfy the milestone.
 The controller stops cooling once the measured temperature reaches the
 physical target, and the environment can end early with `stop_at_target`.
 The deadline threshold does **not** guarantee the FMU actually reaches the
-physical target, due to model mismatch. The trajectory CSV
-records a `deadline` or `target_reached` completion reason and solver metadata.
-When SCIP has no accepted solution, the controller logs a warning and cools
-until the next clock boundary or scheduled reoptimization, whichever comes
-first; missing solver dependencies and invalid inputs raise errors.
+physical target, due to model mismatch. When SCIP has no accepted solution,
+the controller logs a warning and keeps cooling until a scheduled retry or a
+new vintage; missing solver dependencies and invalid inputs raise errors.
 
-Set `agent_specific.save_solver_diagnostics` to `true` to save each solve's
+On episode completion, results are written alongside one another:
+
+- `<run_name>_trajectory.csv` has one row per environment step (`env_step`),
+  including the initial state, and a `deadline` or `target_reached` completion
+  reason. A subsequent row identifies the `solve_id` and `mpc_interval` used
+  for the action preceding that row's state.
+- `<run_name>_solves.csv` has one row per solve, including its trigger,
+  solver status, `solution_quality`, acceptance, gap, bounds and retry step.
+- `<run_name>_mpc_plan.csv` has one row per scenario and predicted MPC interval
+  for accepted solves, including timestamps, prices, actions and temperatures.
+  Rejected solves have no plan rows. The solve and plan files are written when
+  at least one solve was recorded.
+
+Solve IDs start at 1 for each episode, and MPC interval indices start at 0 for
+each solve. `predicted_temperature_at_mpc_interval_end_K` refers to the next
+MPC boundary, not the next FMU step; `predicted_temperature_next_K` remains as
+a compatibility alias. Files are saved on normal episode completion, not for
+an interrupted episode.
+
+Set `agent_specific.solver.save_diagnostics` to `true` to save each solve's
 inputs and scenario prices, plus the generated warm-start candidate, in a
 new temporary directory. The log gives the directory path. CSV files contain
 prices, decisions, temperatures and interpolation values; the warm-start plot
-labels whether SCIP found the candidate feasible and retained it. If a solve
-is not accepted but SCIP has a feasible incumbent, its trajectory and plot
-are saved as `unaccepted_incumbent`; `solve.json` records the status, gap,
-acceptance criteria and SCIP stopping gap. `scip.log` contains SCIP's presolve, search and
+labels whether SCIP found the candidate feasible and retained it. When SCIP
+has a feasible incumbent, its trajectory and plot are saved as
+`unaccepted_incumbent`, whether or not the solve is accepted; the plot states
+its acceptance status. Their CSV interval column is
+`mpc_interval`. `solve.json` records the actual gap as `relative_gap` and the
+configured SCIP stopping gap as `solver_relative_gap`, along with the status
+and acceptance criteria. `scip.log` contains SCIP's presolve, search and
 termination output, including any warm-start constraint violations. The files
 persist until the temporary directory is cleaned up. Diagnostics are disabled
 by default and do not change the

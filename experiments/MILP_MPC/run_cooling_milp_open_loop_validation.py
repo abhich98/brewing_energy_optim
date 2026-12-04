@@ -19,7 +19,7 @@ def main() -> None:
 
     config = CoolingConfig.from_json(args.config)
     model = build_model(config)
-    result = solve_model(model, config.solver)
+    result = solve_model(model, config.solver_name)
     print(f"Solver status: {result.solver.status}; termination: {result.solver.termination_condition}")
     if result.solver.termination_condition == TerminationCondition.infeasible:
         raise SystemExit("No feasible schedule: check the deadline, bounds, and tolerance.")

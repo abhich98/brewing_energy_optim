@@ -32,19 +32,22 @@
   "agent_specific": {
     "price_file": "day_ahead_prices_2022_with_taxes.csv",
     "interval_duration_s": 3600,
-    "reoptimization_after": 10,
-    "temperature_deviation_threshold_K": 0.2,
+    "reoptimization_after": 5,
+    "temperature_deviation_threshold_K": 0.3,
     "target_temperature_offset_K": 1.5,
-    "solver_time_limit_s": 150,
-    "solver_relative_gap": 0.05,
-    "solution_acceptance_criteria": "warm_start_retained",
-    "save_solver_diagnostics": true,
+    "solver": {
+      "time_limit_s": 300,
+      "relative_gap": 0.05,
+      "solution_acceptance_criteria": "warm_start_retained",
+      "save_diagnostics": true,
+      "use_heuristic_start": true
+    },
     "price_scenario_simulator": {
       "n_scenarios": 4,
       "seed": 1,
       "mae_EUR_per_kWh": 0.02,
-      "jump_probability": 0.02,
-      "jump_size_EUR_per_kWh": 0.05,
+      "jump_probability": 0.05,
+      "jump_size_EUR_per_kWh": 0.1,
       "negative_price_policy": "floor_zero"
     },
     "cooling_milp": {
@@ -53,7 +56,7 @@
       "beer_density_kg_per_m3": 1040,
       "beer_heat_capacity_J_per_kg_K": 3770,
       "eer": 4.35,
-      "solver": "scip",
+      "solver_name": "scip",
       "heat_transfer_UA_W_per_K": 84.0505,
       "piecewise_representation": "SOS2"
     }

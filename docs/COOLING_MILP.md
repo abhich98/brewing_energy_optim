@@ -157,7 +157,7 @@ every interval. The model uses Kelvin states and ambient temperatures.
   strictly increasing breakpoints starting at the target, at least one price,
   and a nonempty solver name.
 - The current configured solver is SCIP. The implementation accepts any
-  available Pyomo solver with a name supplied in the configuration and only
+  available Pyomo solver named by `solver_name` in the configuration and only
   accepts an optimal termination as a successful solve.
 
 ## Deterministic FMU integration
