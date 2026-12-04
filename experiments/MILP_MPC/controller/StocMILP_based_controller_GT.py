@@ -82,6 +82,7 @@ class StochasticCoolingController(RuleBased):
         reoptimization_after: int = 1,
         temperature_deviation_threshold_K: float = 0.2,
         target_temperature_offset_K: float = 1.0,
+        intermediate_target_power: float = 4,
         solver: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -127,6 +128,12 @@ class StochasticCoolingController(RuleBased):
             raise ValueError("reoptimization_after must be a positive number of whole MPC intervals.")
         if not all(isfinite(x) and x >= 0 for x in (temperature_deviation_threshold_K, target_temperature_offset_K)):
             raise ValueError("Temperature deviation and target temperature offset must be finite and nonnegative.")
+        if (
+            not isinstance(intermediate_target_power, (int, float))
+            or not isfinite(intermediate_target_power)
+            or intermediate_target_power <= 0
+        ):
+            raise ValueError("intermediate_target_power must be finite and positive.")
         validate_solver_settings(
             self.solver_options["relative_gap"], self.solver_options["solution_acceptance_criteria"]
         )
@@ -141,6 +148,7 @@ class StochasticCoolingController(RuleBased):
         self.retry_after_mpc_intervals = reoptimization_after
         self.temperature_deviation_threshold_K = temperature_deviation_threshold_K
         self.target_temperature_offset_K = target_temperature_offset_K
+        self.intermediate_target_power = intermediate_target_power
         # Cooling decisions per scenario from the last accepted solve, keyed by interval end env step.
         self._previous_plan: dict[int, list[int]] = {}
         self.optim_model_parameters = dict(cooling_milp)
@@ -394,9 +402,10 @@ class StochasticCoolingController(RuleBased):
         is_deadline = horizon_end_env_step == self.episode_env_steps
         current_target_temp = self.target_temperature_K if is_deadline else get_intermediate_target_temperature(
             self.process_initial_K,
-            self.target_temperature_K,
+            self.target_temperature_K - self.target_temperature_offset_K,
             horizon_end_env_step,
             self.episode_env_steps,
+            power=self.intermediate_target_power,
         )
         parameters = dict(self.optim_model_parameters)
         deadline_state = len(interval_durations_s) if is_deadline else None

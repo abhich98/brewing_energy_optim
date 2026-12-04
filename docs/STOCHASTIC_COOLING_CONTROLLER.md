@@ -35,6 +35,7 @@ Important controller options:
 | `reoptimization_after` | Number of completed MPC intervals after which a suboptimal or failed solve is retried. Must be a positive integer. |
 | `temperature_deviation_threshold_K` | Absolute deviation from the linearly interpolated prediction that triggers a new solve. |
 | `target_temperature_offset_K` | Breakpoint sampling offset below the current intermediate milestone or final target. Must be finite and nonnegative. |
+| `intermediate_target_power` | Positive finite exponent controlling how quickly the intermediate target curve approaches its endpoint. Defaults to `4`. |
 | `solver` | Dictionary of optimizer settings; see below. |
 | `price_scenario_simulator` | Scenario count, seed, error magnitude, jump settings, and negative-price policy; see the forecasting document. |
 | `cooling_milp` | Physical tank properties and piecewise capacity settings, including `solver_name`. This `solver_name` is a shared model field and does not choose the native SCIP backend. |
@@ -136,15 +137,18 @@ temperature prediction error. A reoptimization refreshes the measurement; it
 does not forecast ambient temperature.
 
 For a horizon ending before the episode deadline, the controller computes an
-intermediate milestone from the original episode temperature and the physical
-target using a fourth-power progress curve. If `f` is the horizon endpoint's
-fraction of the full episode and `T0` and `Ttarget` are the original initial
-and physical target temperatures, the curve is
+intermediate milestone from the original episode temperature and the
+offset-adjusted target using a power curve. If `f` is the horizon endpoint's
+fraction of the full episode, `T0` is the original initial temperature,
+`Ttarget` is the physical target minus `target_temperature_offset_K`, and `p`
+is `intermediate_target_power`, the curve is
 
-`Tcurve = T0 + (1 - (1 - f)^4) * (Ttarget - T0)`.
+`Tcurve = T0 + (1 - (1 - f)^p) * (Tadjusted - T0)`,
+where `Tadjusted = Ttarget - target_temperature_offset_K`.
 
-The threshold supplied to the model is `max(Ttarget, Tcurve)`. At the episode
-deadline, the physical target is used, with zero target tolerance. The model
+The intermediate threshold is `max(Tadjusted, Tcurve)`. Larger exponents bring
+the milestone closer to the adjusted target earlier in the episode. At the
+episode deadline, the physical target is used, with zero target tolerance. The model
 only enforces this milestone at interval-boundary states; it does not ensure
 the physical FMU reaches the target. If an intermediate milestone is already
 at or above the observed initial temperature for a solve, current model
