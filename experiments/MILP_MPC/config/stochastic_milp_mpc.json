@@ -1,0 +1,61 @@
+{
+  "setup": {
+    "environment_import": "environment.simulation_environment_Gartank.Gartank",
+    "agent_import": "controller.StocMILP_based_controller_GT.StochasticCoolingController",
+    "norm_wrapper_obs": false,
+    "norm_wrapper_reward": false
+  },
+  "paths": {
+    "relpath_scenarios": "/media/cheeko/6E92406092402EC1/Abhilash/github/rule-based-operation-strategy/experiments/rule-based-optimization/data",
+    "relpath_results": "results"
+  },
+  "settings": {
+    "sampling_time": 300,
+    "n_episodes_play": 1,
+    "n_environments": 1,
+    "plot_interval": 100,
+    "verbose": 2,
+    "seed": 1
+  },
+  "environment_specific": {
+    "scenario_time_begin": "2022-01-06 23:15",
+    "scenario_time_end": "2022-01-10 23:15",
+    "temp_start_storage": 287.65,
+    "min_temp_storage": 275.15,
+    "max_temp_storage": 287.65,
+    "V_Gaertank": 460,
+    "h_Gaertank": 22.75,
+    "ambient_file": "Ambient_Temperature_2022.csv",
+    "stop_at_target": true,
+    "plot_results": true
+  },
+  "agent_specific": {
+    "price_file": "day_ahead_prices_2022_with_taxes.csv",
+    "interval_duration_s": 3600,
+    "reoptimization_after": 10,
+    "temperature_deviation_threshold_K": 0.2,
+    "target_temperature_offset_K": 1.5,
+    "solver_time_limit_s": 150,
+    "solver_relative_gap": 0.05,
+    "solution_acceptance_criteria": "warm_start_retained",
+    "save_solver_diagnostics": true,
+    "price_scenario_simulator": {
+      "n_scenarios": 4,
+      "seed": 1,
+      "mae_EUR_per_kWh": 0.02,
+      "jump_probability": 0.02,
+      "jump_size_EUR_per_kWh": 0.05,
+      "negative_price_policy": "floor_zero"
+    },
+    "cooling_milp": {
+      "max_temperature_breakpoints_res_K": 3.0,
+      "tank_volume_m3": 460,
+      "beer_density_kg_per_m3": 1040,
+      "beer_heat_capacity_J_per_kg_K": 3770,
+      "eer": 4.35,
+      "solver": "scip",
+      "heat_transfer_UA_W_per_K": 84.0505,
+      "piecewise_representation": "SOS2"
+    }
+  }
+}

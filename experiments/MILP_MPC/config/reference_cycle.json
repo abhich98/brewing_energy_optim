@@ -25,8 +25,9 @@
         "max_temp_storage": 287.65,
         "V_Gaertank": 460,
         "h_Gaertank": 22.75,
-        "ambient_file": "Ambient_Temperature_2022.csv",
-        "price_file": "day_ahead_prices_2022_with_taxes.csv"
+        "ambient_file": "Ambient_Temperature_2022.csv"
     },
-    "agent_specific": {}
+    "agent_specific": {
+        "price_file": "day_ahead_prices_2022_with_taxes.csv"
+    }
 }

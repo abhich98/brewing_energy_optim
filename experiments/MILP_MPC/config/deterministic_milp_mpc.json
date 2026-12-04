@@ -26,18 +26,18 @@
         "V_Gaertank": 460,
         "h_Gaertank": 22.75,
         "ambient_file": "Ambient_Temperature_2022.csv",
-        "price_file": "day_ahead_prices_2022_with_taxes.csv",
         "stop_at_target": true,
         "plot_results": true
     },
     "agent_specific": {
+        "price_file": "day_ahead_prices_2022_with_taxes.csv",
         "max_mpc_step_time": 3600,
         "target_temperature_offset_K": -0.1,
         "reoptimization_interval_steps": 5,
         "temperature_deviation_threshold_K": 0.2,
         "solver_time_limit_s": 300,
         "cooling_milp": {
-            "terminal_temperature_tolerance_K": 0.1,
+            "target_temperature_tolerance_K": 0.1,
             "max_temperature_breakpoints_res_K": 0.5,
             "tank_volume_m3": 460,
             "beer_density_kg_per_m3": 1040,

@@ -7,7 +7,7 @@ from pathlib import Path
 import pyomo.environ as pyo
 from pyomo.opt import TerminationCondition
 
-from model.cooling_milp import CoolingConfig, build_model, schedule_rows, solve_model
+from cooling_model.milp import CoolingConfig, build_model, schedule_rows, solve_model
 
 
 def main() -> None:

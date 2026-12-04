@@ -1,0 +1,26 @@
+{
+  "scenarios_csv": "results/price_forecasting/forecast-46b5e2d0101d/scenarios.csv",
+  "probabilities_csv": "results/price_forecasting/forecast-46b5e2d0101d/probabilities.csv",
+  "forecast_origin": "2025-11-08T13:00:00+01:00",
+  "horizon_hours": 72,
+  "deadline_state": 72,
+  "negative_price_policy": "floor_zero",
+  "physical": {
+    "initial_temperature_K": 287.65,
+    "target_temperature_K": 274.15,
+    "target_temperature_tolerance_K": 1.5,
+    "temperature_breakpoints_K": [274.15, 277.15, 281.15, 284.15, 287.65],
+    "tank_volume_m3": 460,
+    "beer_density_kg_per_m3": 1040,
+    "beer_heat_capacity_J_per_kg_K": 3770,
+    "eer": 4.35,
+    "heat_transfer_UA_W_per_K": 0.0,
+    "piecewise_representation": "CC"
+  },
+  "solver": {
+    "time_limit_s": 600,
+    "relative_gap": 0.1,
+    "solution_acceptance_criteria": "relative_gap",
+    "use_heuristic_start": true
+  }
+}

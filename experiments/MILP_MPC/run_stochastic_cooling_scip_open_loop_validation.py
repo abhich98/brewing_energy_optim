@@ -13,10 +13,9 @@ from uuid import uuid4
 
 import pandas as pd
 
-from cooling_model.cooling_milp import CoolingConfig
-from cooling_model.stochastic_cooling_milp import StochasticCoolingConfig
-from cooling_model.stochastic_cooling_scip import SCIPStochasticCoolingOptimizer
-from forecasting.metrics import to_gross_EUR_per_kWh
+from cooling_model.milp import CoolingConfig
+from cooling_model.stochastic_milp import StochasticCoolingConfig
+from cooling_model.stochastic_milp_scip import SCIPCoolingResult, SCIPStochasticCoolingOptimizer
 
 ROOT = Path(__file__).resolve().parent
 LOG = logging.getLogger(__name__)
@@ -24,7 +23,7 @@ LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ScenarioPrices:
-    """Aligned hourly scenario prices and their conversion metadata."""
+    """Aligned hourly gross scenario prices and flooring metadata."""
 
     timestamps: pd.DatetimeIndex
     names: list[str]
@@ -34,8 +33,27 @@ class ScenarioPrices:
     floored_prices: int
 
 
+def _load_probabilities(path: Path, names: list[str]) -> list[float]:
+    """Read and normalize the probabilities of the selected scenarios."""
+    frame = pd.read_csv(path)
+    if not {"scenario", "probability"}.issubset(frame.columns):
+        raise ValueError("Probabilities CSV must contain scenario and probability columns.")
+    
+    selected = frame[frame["scenario"].isin(names)]
+    if selected["scenario"].duplicated().any() or set(selected["scenario"]) != set(names):
+        raise ValueError("Probabilities must contain exactly one entry for each selected scenario.")
+
+    values = pd.to_numeric(selected.set_index("scenario").loc[names, "probability"], errors="raise").astype(float)
+    total = sum(values)
+    if not values.map(math.isfinite).all() or (values < 0).any() or not math.isfinite(total) or total <= 0:
+        raise ValueError("Selected scenario probabilities must be finite, nonnegative, and sum to a positive value.")
+    LOG.info("Normalizing selected scenario probabilities (sum=%s).", total)
+    
+    return (values / total).to_list()
+
+
 def load_scenario_prices(config: dict, root: Path = ROOT) -> ScenarioPrices:
-    """Load one origin and prepare known and scenario prices in EUR/kWh."""
+    """Load already-gross hourly prices and validate the shared known-price prefix."""
     horizon = config["horizon_hours"]
     if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
         raise ValueError("horizon_hours must be a positive integer.")
@@ -82,27 +100,19 @@ def load_scenario_prices(config: dict, root: Path = ROOT) -> ScenarioPrices:
     if not gross_prices.map(math.isfinite).to_numpy().all():
         raise ValueError("Scenario prices must be finite.")
     known_values = gross_prices.loc[:first_stage - 1, names]
-    overwritten = int(known_values.ne(known_values["scenario_000"], axis="index").to_numpy().sum())
-    if overwritten:
-        raise ValueError(f"{overwritten} known-stage scenario prices are inconsistent with scenario_000.")
+    inconsistent = int(known_values.ne(known_values["scenario_000"], axis="index").to_numpy().sum())
+    if inconsistent:
+        raise ValueError(f"{inconsistent} known-stage scenario prices are inconsistent with scenario_000.")
 
     # Check for negative scenario prices and handle according to policy.
     floored = int((gross_prices < 0).to_numpy().sum())
     if floored and policy == "reject":
-        raise ValueError(f"{floored} converted scenario prices are negative.")
+        raise ValueError(f"{floored} gross scenario prices are negative.")
     if floored:
-        LOG.warning("Floored %s negative converted scenario prices to zero.", floored)
+        LOG.warning("Floored %s negative gross scenario prices to zero.", floored)
         gross_prices = gross_prices.clip(lower=0)
 
-    probabilities_df = pd.read_csv(root / config["probabilities_csv"])
-    if not {"scenario", "probability"}.issubset(probabilities_df.columns):
-        raise ValueError("Probabilities CSV must contain scenario and probability columns.")
-    # if probabilities_df["scenario"].duplicated().any() or set(probabilities_df["scenario"]) != set(names):
-    #     raise ValueError("Probabilities must contain exactly one entry for each scenario.")
-    by_name = probabilities_df.set_index("scenario")["probability"]
-    probabilities = pd.to_numeric(by_name.loc[names], errors="raise").astype(float)
-    print("Normalizing probabilities!!!")
-    probabilities = (probabilities / probabilities.sum()).to_list()
+    probabilities = _load_probabilities(root / config["probabilities_csv"], names)
     return ScenarioPrices(timestamps, names, probabilities, gross_prices, first_stage, floored)
 
 
@@ -124,20 +134,9 @@ def build_config(config: dict, prices: ScenarioPrices) -> StochasticCoolingConfi
     )
 
 
-def run(config: dict, output: Path, root: Path = ROOT) -> None:
-    """Solve the selected scenarios and save a summary and accepted schedules."""
-
-    prices = load_scenario_prices(config, root)
-    stochastic = build_config(config, prices)
-    optimizer = SCIPStochasticCoolingOptimizer(stochastic, **config["solver"])
-    model = optimizer.build()
-    output.mkdir(parents=True, exist_ok=False)
-    LOG.info(
-        "Solving %s scenarios across %s hours, including %s shared first-stage hours.",
-        len(prices.names), len(prices.timestamps), prices.first_stage_intervals,
-    )
-    result = optimizer.solve(model)
-    summary = {
+def _summary(config: dict, prices: ScenarioPrices, result: SCIPCoolingResult) -> dict:
+    """Collect solver outcome and input metadata for the output summary."""
+    return {
         "config": config,
         "first_stage_intervals": prices.first_stage_intervals,
         "negative_gross_prices_floored": prices.floored_prices,
@@ -150,9 +149,9 @@ def run(config: dict, output: Path, root: Path = ROOT) -> None:
         "warm_start_submitted": result.warm_start_submitted,
         "witness_state": dict(zip(prices.names, result.witness_state)) if result.witness_state is not None else None,
     }
-    if not result.accepted:
-        (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        raise RuntimeError(f"SCIP did not return an accepted solution (status={result.status}); see {output / 'summary.json'}.")
+
+def _schedule(prices: ScenarioPrices, stochastic: StochasticCoolingConfig, result: SCIPCoolingResult) -> pd.DataFrame:
+    """Construct interval rows for an accepted solution."""
     if result.temperature_K is None or result.cooling_on is None or result.power_kW is None:
         raise RuntimeError("Accepted SCIP solution is missing trajectories.")
 
@@ -175,7 +174,27 @@ def run(config: dict, output: Path, root: Path = ROOT) -> None:
                 "electricity_kWh": power / stochastic.physical.eer,
                 "cost_EUR": gross * power / stochastic.physical.eer,
             })
-    pd.DataFrame(rows).to_csv(output / "schedule.csv", index=False)
+    return pd.DataFrame(rows)
+
+
+def run(config: dict, output: Path, root: Path = ROOT) -> None:
+    """Solve the selected scenarios and save a summary and accepted schedules."""
+    prices = load_scenario_prices(config, root)
+    stochastic = build_config(config, prices)
+    optimizer = SCIPStochasticCoolingOptimizer(stochastic, **config["solver"])
+    model = optimizer.build()
+    output.mkdir(parents=True, exist_ok=False)
+    LOG.info(
+        "Solving %s scenarios across %s hours, including %s shared first-stage hours.",
+        len(prices.names), len(prices.timestamps), prices.first_stage_intervals,
+    )
+    result = optimizer.solve(model)
+    summary = _summary(config, prices, result)
+    if not result.accepted:
+        (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        raise RuntimeError(f"SCIP did not return an accepted solution (status={result.status}); see {output / 'summary.json'}.")
+
+    _schedule(prices, stochastic, result).to_csv(output / "schedule.csv", index=False)
     (output / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     LOG.info("Accepted SCIP result: status=%s, objective=%.4f EUR; saved to %s", result.status, result.objective_EUR, output)
 
