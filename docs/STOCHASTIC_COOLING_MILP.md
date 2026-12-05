@@ -294,13 +294,11 @@ and solves a native SCIP model. Both
 supported. The `physical.solver_name` field is validated by the shared configuration
 but does not select the SCIP backend.
 
-Construct the optimizer with `relative_gap=0.05` and
-`solution_acceptance_criteria="relative_gap"` by default, optionally set
+Construct the optimizer with `relative_gap=0.05` by default, optionally set
 `time_limit_s`, build the model and call `solve(model)`. The returned
 `SCIPCoolingResult` includes the SCIP status, whether the result was accepted,
-objective, dual bound, SCIP relative gap, trajectories, the selected
-`witness_state` for each scenario, and whether a warm
-start was submitted. Trajectories and objective are omitted for a rejected
+objective, dual bound, SCIP relative gap, trajectories, and whether a warm
+start was retained. Trajectories and objective are omitted for a rejected
 result. SCIP's relative gap uses
 `abs(primal_bound - dual_bound) / min(abs(primal_bound), abs(dual_bound))`,
 with special handling for zero or opposite-sign bounds; it may report an
@@ -323,21 +321,13 @@ before rejecting an infeasible start. A rejected or unretained candidate is
 not used; the heuristic does not guarantee feasibility or improved runtime.
 Disable it with `use_heuristic_start=False`.
 
-`solution_acceptance_criteria` selects one of two policies:
-
-- `"relative_gap"` accepts a feasible optimal solution, or an incumbent with
-  finite bound and gap no greater than `relative_gap` after `gaplimit`,
-  `timelimit`, `nodelimit`, `stallnodelimit`, or `totalnodelimit`.
-- `"warm_start_retained"` accepts a proven-optimal solution, or the best
-  feasible incumbent after one of those limit statuses regardless of its bound
-  or gap, provided SCIP retained the warm start. An accepted incumbent after a
-  limit is no worse than the warm start for the model's objective, but its
-  actual optimality and physical performance are not guaranteed.
-
-`relative_gap` controls SCIP's stopping gap in both modes and must be
-finite between 0 and 1. In `"relative_gap"` mode it is also the acceptance
-threshold. An optional positive finite `time_limit_s` sets SCIP's time limit. Rejected
-results contain no objective or trajectories.
+The optimizer accepts a proven-optimal solution or a feasible incumbent after
+`gaplimit`, `timelimit`, `nodelimit`, `stallnodelimit`, or `totalnodelimit`,
+whether or not a warm start was retained. Such an incumbent is not necessarily
+proven optimal. The controller uses `relative_gap`, which must be finite between
+0 and 1, to decide whether an accepted incumbent needs a scheduled retry; it
+does not set SCIP's stopping gap. An optional positive finite `time_limit_s`
+sets SCIP's time limit. Rejected results contain no objective or trajectories.
 
 The native SCIP tests cover interpolation, recourse, duration-dependent
 dynamics, witness requirements, infeasibility, warm starts, and gap acceptance:

@@ -20,7 +20,6 @@
   "solver": {
     "time_limit_s": 600,
     "relative_gap": 0.1,
-    "solution_acceptance_criteria": "relative_gap",
     "use_heuristic_start": true
   }
 }

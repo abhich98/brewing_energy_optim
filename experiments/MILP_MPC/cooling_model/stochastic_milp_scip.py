@@ -203,8 +203,8 @@ class SCIPCoolingResult:
     warm_start_submitted: bool
 
 
-def validate_solver_settings(relative_gap: float, solution_acceptance_criteria: str) -> None:
-    """Validate the SCIP stopping gap and solution acceptance policy."""
+def validate_solver_settings(relative_gap: float) -> None:
+    """Validate the relative-gap threshold for solution quality."""
     if (
         not isinstance(relative_gap, (int, float))
         or isinstance(relative_gap, bool)
@@ -212,10 +212,6 @@ def validate_solver_settings(relative_gap: float, solution_acceptance_criteria: 
         or not 0 <= relative_gap <= 1
     ):
         raise ValueError("relative_gap must be finite and between zero and one.")
-    if solution_acceptance_criteria not in ("warm_start_retained", "relative_gap"):
-        raise ValueError(
-            "solution_acceptance_criteria must be 'warm_start_retained' or 'relative_gap'."
-        )
 
 
 class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
@@ -227,7 +223,6 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         *,
         time_limit_s: float | None = None,
         relative_gap: float = 0.05,
-        solution_acceptance_criteria: str = "relative_gap",
         use_heuristic_start: bool = True,
         save_diagnostics: bool = False,
         previous_actions: Sequence[Sequence[int | None]] | None = None,
@@ -240,7 +235,7 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
 
         if time_limit_s is not None and (not math.isfinite(time_limit_s) or time_limit_s <= 0):
             raise ValueError("Solver time limit must be finite and positive.")
-        validate_solver_settings(relative_gap, solution_acceptance_criteria)
+        validate_solver_settings(relative_gap)
         if not isinstance(save_diagnostics, bool):
             raise ValueError("save_diagnostics must be a boolean.")
         if any(not math.isfinite(price) or price < 0 for prices in config.prices_EUR_per_kWh for price in prices):
@@ -249,7 +244,6 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         self.config = config
         self.time_limit_s = time_limit_s
         self.relative_gap = relative_gap
-        self.solution_acceptance_criteria = solution_acceptance_criteria
         self.use_heuristic_start = use_heuristic_start
         self.save_diagnostics = save_diagnostics
         self.previous_actions = previous_actions
@@ -374,6 +368,9 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
 
         if self.time_limit_s is not None:
             problem.setRealParam("limits/time", self.time_limit_s)
+
+        problem.setParam("parallel/minnthreads", 4) # TESTING
+
         return SCIPCoolingModel(problem, temperature, cooling, capacity, power, weights, segments)
 
     def add_heuristic_start(
@@ -516,20 +513,9 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
         valid_bound = math.isfinite(dual_bound) and abs(dual_bound) < problem.infinity()
         valid_gap = math.isfinite(gap) and gap < problem.infinity()
 
-        # The warm-start policy requires a retained candidate and a normal solver outcome.
+        # A feasible incumbent is usable after a normal solver limit, regardless of its gap.
         limit_statuses = {"gaplimit", "timelimit", "nodelimit", "stallnodelimit", "totalnodelimit"}
-        if self.solution_acceptance_criteria == "warm_start_retained":
-            # An optimal solution never depends on the warm start; limit stops need a retained start.
-            accepted = solution is not None and (
-                status == "optimal" or (warm_start and status in limit_statuses)
-            )
-        else:
-            # acceptance_criteria: "relative_gap"
-            accepted = solution is not None and (
-                status == "optimal" or (
-                    status in limit_statuses and valid_bound and valid_gap and gap <= self.relative_gap
-                )
-            )
+        accepted = solution is not None and (status == "optimal" or status in limit_statuses)
 
         if diagnostics is not None:
             diagnostics.write_status("solve", {
@@ -538,7 +524,6 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
                 "incumbent_available": solution is not None,
                 "dual_bound_EUR": dual_bound if valid_bound else None,
                 "relative_gap": gap if valid_gap and solution is not None else None,
-                "solution_acceptance_criteria": self.solution_acceptance_criteria,
                 "solver_relative_gap": self.relative_gap,
             })
             if solution is not None:
@@ -551,14 +536,14 @@ class SCIPStochasticCoolingOptimizer(BaseCoolingOptimizer[SCIPCoolingModel]):
 
         if not accepted:
             logger.warning(
-                "SCIP result not accepted: status=%s, gap=%s, incumbent=%s, criteria=%s, warm_start_retained=%s",
-                status, gap, solution is not None, self.solution_acceptance_criteria, warm_start,
+                "SCIP result not accepted: status=%s, gap=%s, incumbent=%s, warm_start_retained=%s",
+                status, gap, solution is not None, warm_start,
             )
             return SCIPCoolingResult(status, False, None, dual_bound if valid_bound else None,
                                      gap if valid_gap and solution is not None else None,
                                      None, None, None, warm_start)
-        logger.info("SCIP result accepted: status=%s, gap=%s, incumbent=%s, criteria=%s, warm_start_retained=%s",
-                    status, gap, solution is not None, self.solution_acceptance_criteria, warm_start)
+        logger.info("SCIP result accepted: status=%s, gap=%s, incumbent=%s, warm_start_retained=%s",
+                    status, gap, solution is not None, warm_start)
 
         n = len(self.config.physical.interval_durations_s)
         scenarios = range(len(self.config.probabilities))

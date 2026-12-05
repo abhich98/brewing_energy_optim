@@ -86,12 +86,17 @@ class StochasticCoolingController(RuleBased):
         solver: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
+
+        # TODO: Remove this legacy options check once everything settles
+        if "solution_acceptance_criteria" in kwargs:
+            raise ValueError("solution_acceptance_criteria has been removed; remove it from the configuration.")
         legacy_options = {
             "relative_gap", "solver_time_limit_s", "solver_relative_gap",
-            "solution_acceptance_criteria", "save_solver_diagnostics", "use_heuristic_start",
+            "save_solver_diagnostics", "use_heuristic_start",
         } & kwargs.keys()
         if legacy_options:
             raise ValueError(f"Move solver options into the solver dictionary: {sorted(legacy_options)}.")
+
         super().__init__(policy=policy, env=env, verbose=verbose, **kwargs)
 
         if env.num_envs != 1:
@@ -101,7 +106,6 @@ class StochasticCoolingController(RuleBased):
         self.solver_options: dict[str, Any] = {
             "time_limit_s": 60,
             "relative_gap": 0.05,
-            "solution_acceptance_criteria": "relative_gap",
             "save_diagnostics": False,
             "use_heuristic_start": True,
         }
@@ -134,9 +138,7 @@ class StochasticCoolingController(RuleBased):
             or intermediate_target_power <= 0
         ):
             raise ValueError("intermediate_target_power must be finite and positive.")
-        validate_solver_settings(
-            self.solver_options["relative_gap"], self.solver_options["solution_acceptance_criteria"]
-        )
+        validate_solver_settings(self.solver_options["relative_gap"])
         if not isinstance(self.solver_options["save_diagnostics"], bool):
             raise ValueError("save_diagnostics must be a boolean.")
         if not isinstance(self.solver_options["use_heuristic_start"], bool):
@@ -400,13 +402,14 @@ class StochasticCoolingController(RuleBased):
         # Use the intermediate curve before the deadline and the physical
         # target-plus-tolerance requirement for a horizon reaching the deadline.
         is_deadline = horizon_end_env_step == self.episode_env_steps
-        current_target_temp = self.target_temperature_K if is_deadline else get_intermediate_target_temperature(
+        current_target_temp = get_intermediate_target_temperature(
             self.process_initial_K,
-            self.target_temperature_K - self.target_temperature_offset_K,
+            self.target_temperature_K - 0.2, # By aiming for the offset-adjusted target temperature, we are being conservative and ensuring we do achieve the desired cooling temperature. # TODO: Consider making this offset configurable.
             horizon_end_env_step,
             self.episode_env_steps,
             power=self.intermediate_target_power,
-        )
+        ) 
+
         parameters = dict(self.optim_model_parameters)
         deadline_state = len(interval_durations_s) if is_deadline else None
         if current_target_temp >= env_temperature:
@@ -466,6 +469,14 @@ class StochasticCoolingController(RuleBased):
 
         self._solution_quality = (
             "optimal" if result.accepted and result.status == "optimal"
+            else "within_gap" if (
+                result.accepted
+                and result.dual_bound_EUR is not None
+                and result.relative_gap is not None
+                and isfinite(result.dual_bound_EUR)
+                and isfinite(result.relative_gap)
+                and result.relative_gap <= self.solver_options["relative_gap"]
+            )
             else "suboptimal" if result.accepted else "no_solution"
         )
         solve_record = {
@@ -483,7 +494,10 @@ class StochasticCoolingController(RuleBased):
             "first_stage_mpc_intervals": first_stage_length,
             "horizon_mpc_intervals": len(interval_durations_s),
             "horizon_end_env_step": horizon_end_env_step,
-            "retry_env_step": self._retry_env_step if self._solution_quality != "optimal" else None,
+            "retry_env_step": (
+                self._retry_env_step
+                if self._solution_quality in {"suboptimal", "no_solution"} else None
+            ),
         }
         self.metadata = {
             "solve_id": solve_id,

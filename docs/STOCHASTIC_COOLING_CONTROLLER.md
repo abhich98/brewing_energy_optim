@@ -46,12 +46,13 @@ Solver options live under `agent_specific.solver` and use the native
 | Option | Default | Meaning |
 |---|---:|---|
 | `time_limit_s` | 60 | Positive finite SCIP time limit in seconds. |
-| `relative_gap` | 0.05 | SCIP stopping gap and, for the matching acceptance policy, the acceptance threshold. |
-| `solution_acceptance_criteria` | `"relative_gap"` | `"relative_gap"` or `"warm_start_retained"`. |
+| `relative_gap` | 0.05 | Maximum SCIP-reported gap considered good enough to avoid a scheduled retry; does not stop SCIP early. |
 | `save_diagnostics` | `false` | Save per-solve inputs, candidate/incumbent trajectories and SCIP log to a temporary directory. |
 | `use_heuristic_start` | `true` | Generate a heuristic warm start and allow replay of the previous accepted plan. |
 
-The previous flat solver options are not accepted; move them into `solver`.
+The former `solution_acceptance_criteria` option is no longer accepted; remove
+it from existing configurations. Previous flat solver options are not accepted;
+move supported options into `solver`.
 Controller-only `previous_actions` are built from the previous plan and must
 not be configured in JSON. Invalid and unknown solver options fail early.
 
@@ -99,28 +100,24 @@ step:
   interpolated shared-plan temperature by more than
   `temperature_deviation_threshold_K`, or when a new scenario vintage is
   issued.
-- A solve is **optimal** only when its accepted SCIP result has status
-  `optimal`. Accepted results stopped by `gaplimit`, `timelimit`, or another
-  limit are **suboptimal**.
-- Suboptimal results and solves with no accepted solution are retried after
-  `reoptimization_after` completed clock-hour MPC intervals. An optimal solve
-  is not retried on this timer, but still responds to deviation and new
-  vintage triggers.
+- A proven SCIP `optimal` solution is **optimal**. An incumbent from a
+  supported limit with a finite bound and a gap at or below `relative_gap` is
+  **within_gap**: good enough to avoid a scheduled retry, but not proven optimal.
+- A feasible incumbent with a larger or unavailable gap is **suboptimal** and
+  is used temporarily. Suboptimal results and solves without a usable solution
+  are retried after `reoptimization_after` completed clock-hour MPC intervals.
+  Optimal and within-gap results still respond to deviation and new-vintage
+  triggers.
 - A partial first interval counts as one completed interval. For example, with
   a solve at 23:15 and retry count 2, the retry is due at 01:00.
 - When a solve is rejected, the controller applies cooling-on fallback until
   a retry or new-vintage trigger. The physical target always overrides the
   plan: when the measured temperature reaches it, cooling is switched off.
 
-`solution_acceptance_criteria` controls which SCIP results can be used:
-
-- `"relative_gap"` accepts a proven-optimal solution or a feasible incumbent
-  that meets the configured relative-gap threshold at a supported solver
-  limit.
-- `"warm_start_retained"` accepts a proven-optimal solution, or a feasible
-  incumbent after a supported solver limit when SCIP retained the warm start.
-  The incumbent may have a larger or unavailable gap; it is no worse than the
-  retained start for the model objective, but optimality is not established.
+The optimizer accepts a proven-optimal solution or a feasible incumbent after
+`gaplimit`, `timelimit`, `nodelimit`, `stallnodelimit`, or `totalnodelimit`,
+independently of warm-start retention. Other statuses do not produce a usable
+plan. SCIP's actual status and gap remain in the solve record.
 
 With `use_heuristic_start: true`, the optimizer creates a heuristic candidate
 and the controller can also replay decisions from the previous accepted
