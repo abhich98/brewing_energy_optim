@@ -36,6 +36,7 @@
     "temperature_deviation_threshold_K": 0.3,
     "target_temperature_offset_K": 1.3,
     "intermediate_target_power": 3,
+    "reference_mode": false,
     "solver": {
       "time_limit_s": 90,
       "relative_gap": 0.05,

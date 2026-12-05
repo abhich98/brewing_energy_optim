@@ -25,6 +25,28 @@ gross hourly price CSV; `environment_specific.ambient_file` selects the
 ambient-temperature file. The example uses an absolute local path for the
 scenario directory and should be changed for another machine.
 
+To run all configured Gärtank cycle/mode combinations in parallel:
+
+```bash
+uv run python experiments/MILP_MPC/run_experiment_Gartank_all_cycles.py --workers 2
+```
+
+`--workers` limits simultaneous runs and defaults to 2. Runs use Joblib's
+`loky` process workers and each has a separate result directory under
+`results/Gartank_<year><suffix>/Gartank_cycle<cycle>_<year>_<mode>/`.
+The runner uses its `YEAR`, `MORE`, and `OMIT_CYCLES` constants to select
+configurations. A worker can process multiple runs; the runner replaces its
+previous ETAx file logger before starting each one.
+
+To combine the trajectory, solver, and MPC-plan CSVs after the runs finish:
+
+```bash
+uv run python misc/combine_milp_mpc_results.py experiments/MILP_MPC/results/Gartank_2025
+```
+
+The script writes the combined CSVs and a per-cycle energy/cost summary into
+the supplied results folder.
+
 Important controller options:
 
 | Setting | Meaning |
@@ -36,6 +58,7 @@ Important controller options:
 | `temperature_deviation_threshold_K` | Absolute deviation from the linearly interpolated prediction that triggers a new solve. |
 | `target_temperature_offset_K` | Breakpoint sampling offset below the current intermediate milestone or final target. Must be finite and nonnegative. |
 | `intermediate_target_power` | Positive finite exponent controlling how quickly the intermediate target curve approaches its endpoint. Defaults to `4`. |
+| `reference_mode` | When `true`, bypasses scenario generation and optimization; cools continuously until the minimum storage temperature is reached, then stops. Defaults to `false`. |
 | `solver` | Dictionary of optimizer settings; see below. |
 | `price_scenario_simulator` | Scenario count, seed, error magnitude, jump settings, and negative-price policy; see the forecasting document. |
 | `cooling_milp` | Physical tank properties and piecewise capacity settings, including `solver_name`. This `solver_name` is a shared model field and does not choose the native SCIP backend. |

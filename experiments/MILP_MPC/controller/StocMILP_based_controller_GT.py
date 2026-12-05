@@ -83,6 +83,7 @@ class StochasticCoolingController(RuleBased):
         temperature_deviation_threshold_K: float = 0.2,
         target_temperature_offset_K: float = 1.0,
         intermediate_target_power: float = 4,
+        reference_mode: bool = False,
         solver: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -101,6 +102,9 @@ class StochasticCoolingController(RuleBased):
 
         if env.num_envs != 1:
             raise ValueError("StochasticCoolingController requires exactly one environment.")
+        if not isinstance(reference_mode, bool):
+            raise ValueError("reference_mode must be a boolean.")
+        self.reference_mode = reference_mode
         if solver is not None and not isinstance(solver, Mapping):
             raise ValueError("solver must be a dictionary of solver options.")
         self.solver_options: dict[str, Any] = {
@@ -166,8 +170,12 @@ class StochasticCoolingController(RuleBased):
         self.episode_start_time = env.get_attr("scenario_time_begin")[0]
         validate_episode_clock(self.episode_start_time, self.episode_env_steps, self.env_step_duration_s)
 
-        self.hourly_prices = load_hourly_prices(env, price_file)
-        self.prices = load_episode_prices(env, price_file, hourly_prices=self.hourly_prices)
+        if self.reference_mode:
+            self.hourly_prices = None
+            self.prices = load_episode_prices(env, price_file)
+        else:
+            self.hourly_prices = load_hourly_prices(env, price_file)
+            self.prices = load_episode_prices(env, price_file, hourly_prices=self.hourly_prices)
         observations = env.get_attr("state_config")[0].observations
         self.temperature_index = observations.index("storage_temperature")
         self.ambient_index = observations.index("ambient_temp")
@@ -198,7 +206,8 @@ class StochasticCoolingController(RuleBased):
         self._scenario_probabilities: pd.DataFrame | None = None
         self._scenario_start: pd.Timestamp | None = None
         self._scenario_end: pd.Timestamp | None = None
-        self._refresh_scenario_cache(self._issue_origin_for(pd.Timestamp(self.episode_start_time)))
+        if not self.reference_mode:
+            self._refresh_scenario_cache(self._issue_origin_for(pd.Timestamp(self.episode_start_time)))
 
     def _issue_origin_for(self, local_time: pd.Timestamp) -> pd.Timestamp:
         """Return the latest 13:00 Europe/Berlin price-scenario issue time."""
@@ -299,6 +308,13 @@ class StochasticCoolingController(RuleBased):
 
         self._last_env_step = env_step
         temperature = float(observation[self.temperature_index])
+        if self.reference_mode:
+            self.action = float(temperature > self.target_temperature_K)
+            self.metadata = {
+                "status": "reference_cooling" if self.action else "target_reached",
+            }
+            return np.array([self.action])
+
         ambient = float(observation[self.ambient_index])
         now = pd.Timestamp(self.episode_start_time) + pd.Timedelta(seconds=env_step * self.env_step_duration_s)
 
