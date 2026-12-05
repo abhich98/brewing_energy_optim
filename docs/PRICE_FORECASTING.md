@@ -219,14 +219,20 @@ through D+3. This boundary comes from
 from an assumed fixed count of first-stage intervals. The reference CSV must
 cover the complete vintage even when the FMU episode ends earlier.
 
-For each unknown hour and scenario, the simulator adds independent,
-zero-mean Gaussian noise with standard deviation
-`mae_EUR_per_kWh * sqrt(pi/2)` to the realized gross price. This makes the
-configured MAE the expected absolute Gaussian error before jumps and price
-flooring, not a guarantee of finite-sample error. Independently, with
-`jump_probability`, it adds a jump of magnitude `jump_size_EUR_per_kWh` with
-equal probability of either sign. Published hours are copied identically
-across scenarios. Scenario probabilities are equal.
+For each unknown hour, the simulator first shifts the realized gross price by
+an independent zero-mean Gaussian error shared across all scenarios. Its
+standard deviation is `forecast_mean_mae_EUR_per_kWh * sqrt(pi/2)`. This
+parameter defaults to zero. The result is the simulated forecast mean, which
+can differ from the actual price.
+
+Each scenario then gets independent zero-mean Gaussian noise with standard
+deviation `mae_EUR_per_kWh * sqrt(pi/2)` around that mean. Independently,
+with `jump_probability`, it adds a jump of magnitude `jump_size_EUR_per_kWh`
+with equal probability of either sign. Each MAE parameter specifies an
+expected absolute Gaussian error for its own component before jumps and
+price flooring, not a finite-sample or total forecast MAE. Mean errors are
+independent across hours and do not model sustained biases. Published hours
+receive neither perturbation. Scenario probabilities are equal.
 
 The controller passes `price_basis="gross"` and zero surcharge and VAT, so
 the simulator does not convert or re-tariff the gross historical prices.
@@ -237,7 +243,7 @@ cost still uses the original historical endpoint prices, not the clipped
 scenario input.
 
 The controller's `price_scenario_simulator` configuration contains
-`n_scenarios`, `seed`, `mae_EUR_per_kWh`, `jump_probability`,
+`n_scenarios`, `seed`, `mae_EUR_per_kWh`, `forecast_mean_mae_EUR_per_kWh`, `jump_probability`,
 `jump_size_EUR_per_kWh`, and `negative_price_policy`. A deterministic
 issue-specific seed is derived from the configured seed and issue date; the
 paths remain stable within that vintage and change at the next daily issue.

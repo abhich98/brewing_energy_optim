@@ -1,5 +1,6 @@
 """Shared electricity-price conversions and error metrics."""
 
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import overload
 
 import pandas as pd
@@ -39,6 +40,32 @@ def to_gross_EUR_per_kWh(
         subtotal_EUR_per_kWh <= 0,
         subtotal_EUR_per_kWh * (1 + vat_rate),
     )
+
+
+def to_gross_EUR_per_MWh(
+    net_prices_EUR_per_MWh: pd.Series,
+    surcharge_EUR_per_kWh: float,
+    vat_rate: float,
+) -> pd.Series:
+    """Convert net EUR/MWh prices to gross EUR/MWh, rounded half-up to cents."""
+    surcharge_EUR_per_MWh = Decimal(str(surcharge_EUR_per_kWh)) * 1000
+    vat_multiplier = Decimal(1) + Decimal(str(vat_rate))
+
+    def convert(net_price: float) -> float:
+        try:
+            net = Decimal(str(net_price))
+        except InvalidOperation as error:
+            raise ValueError(f"Invalid net price: {net_price!r}") from error
+        if not net.is_finite():
+            return float(net)
+
+        subtotal = net + surcharge_EUR_per_MWh
+        gross = subtotal * vat_multiplier if subtotal > 0 else subtotal
+        return float(
+            gross.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        )
+
+    return net_prices_EUR_per_MWh.map(convert)
 
 
 def mean_absolute_error_EUR_per_MWh(

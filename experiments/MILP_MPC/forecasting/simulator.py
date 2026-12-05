@@ -38,6 +38,7 @@ def price_scenarios(
     vat_rate: float,
     *,
     mae_EUR_per_kWh: float,
+    forecast_mean_mae_EUR_per_kWh: float = 0.0,
     jump_probability: float = 0.0,
     jump_size_EUR_per_kWh: float = 0.0,
     negative_price_policy: str = "floor_zero",
@@ -48,9 +49,13 @@ def price_scenarios(
     Args:
         origin: Timezone-aware forecast timestamp. It is converted to UTC for
                 data alignment and must represent 13:00 Europe/Berlin.
+        forecast_mean_mae_EUR_per_kWh: Expected absolute Gaussian error of
+            the hourly forecast mean in gross EUR/kWh, before price flooring.
+            Each error is shared by all scenarios for that unknown hour.
         Check provider for information about remaining arguments and their meaning.
 
-    The Gaussian MAE is before jumps and price flooring. ``data`` is hourly,
+    Scenario Gaussian MAE is relative to the perturbed mean, before jumps and
+    price flooring. ``data`` is hourly,
     timezone-aware, and indexed by UTC-equivalent instants; it contains either
     ``price_EUR_per_MWh`` (net) or ``price_EUR_per_kWh`` (gross).
     ``forecaster`` is unused and is accepted for provider interface compatibility.
@@ -62,10 +67,16 @@ def price_scenarios(
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError("seed must be a nonnegative integer.")
 
-    parameters = (mae_EUR_per_kWh, jump_probability, jump_size_EUR_per_kWh, surcharge_EUR_per_kWh, vat_rate)
+    parameters = (
+        mae_EUR_per_kWh, forecast_mean_mae_EUR_per_kWh, jump_probability,
+        jump_size_EUR_per_kWh, surcharge_EUR_per_kWh, vat_rate,
+    )
     if not all(isfinite(value) for value in parameters):
         raise ValueError("Scenario parameters must be finite.")
-    if mae_EUR_per_kWh < 0 or jump_size_EUR_per_kWh < 0 or surcharge_EUR_per_kWh < 0 or vat_rate < 0:
+    if (
+        mae_EUR_per_kWh < 0 or forecast_mean_mae_EUR_per_kWh < 0
+        or jump_size_EUR_per_kWh < 0 or surcharge_EUR_per_kWh < 0 or vat_rate < 0
+    ):
         raise ValueError("MAE, jump size, surcharge and VAT must be nonnegative.")
     if not 0 <= jump_probability <= 1:
         raise ValueError("jump_probability must be between zero and one.")
@@ -100,6 +111,15 @@ def price_scenarios(
     jumps = rng.random(shape) < jump_probability
     directions = rng.choice((-1.0, 1.0), size=shape)
     values[unknown] += noise + jumps * directions * jump_size_EUR_per_kWh
+
+    # A separate seeded stream keeps the mean independent of scenario count.
+    if forecast_mean_mae_EUR_per_kWh > 0:
+        mean_rng = np.random.default_rng(np.random.SeedSequence([seed, 1]))
+        mean_noise = mean_rng.normal(
+            0.0, forecast_mean_mae_EUR_per_kWh * sqrt(pi / 2), size=shape[0]
+        )
+        values[unknown] += mean_noise[:, None]
+
     negative_count = int((values < 0).sum())
     if negative_count and negative_price_policy == "reject":
         raise ValueError(f"{negative_count} simulated gross prices are negative.")
