@@ -7,14 +7,14 @@ In plain terms: the controller repeatedly decides when the tank's cooling system
 ## Overview
 **Beer**, the favorite beverage of many, is produced through a complex, multi-step process that involves mash preparation, fermentation, conditioning, and other stages before it reaches the consumer. Through these various stages, the raw materials go through varying temperature conditions that must be carefully controlled to ensure proper fermentation and product quality.
 
-Fermentation-tank temperature control is a critical part of beer fermentation, maturation (lagering), and storage to promote yeast growth, sedimentation, refine and maintain beer flavour. **Intermediate stages include energy-intensive cooling and temperature maintenance, which offer opportunities for energy optimisation.** Cooling is an energy-intensive process and the refrigeration plant must work against the heat added by the tank, its contents, and its surroundings.
+Fermentation-tank temperature control is a critical part of beer fermentation, maturation (lagering), and storage to promote yeast growth, sedimentation, refine and maintain beer flavour. **An intermediate stage includes energy-intensive cooling, which offers opportunities for energy optimisation.**
 
 ![Veltins tank temperature profile](docs/Adrian_translated_fig_7_3.jpg)
 
 This figure with translated text shows the temperature profile of the Veltins fermentation tank as reported in von Hayn (2025) [1].
 
 ### The Main Cooling Phase
-This project focuses on the **main cooling phase**, identified in the thesis by von Hayn (2025) [1] as the period after beer maturation where the temperature is actively reduced from **14.5°C to 2°C**. A single fermentation tank (GT01) consumed **38,805 kWh** across its 27 cooling cycles in the year 2022, ranging from 35-55 hours per cycle. Depending on the operational strategy of the tank, the cooling process could be flexible, with a deadline (the tank must reach the target within the deadline) that is long enough to allow for strategic scheduling. This allows the brewery to shift cooling work into cheaper price periods, as long as the deadline is still met.
+This project focuses on the **main cooling phase**, identified in the thesis by von Hayn (2025) [1] as the period after beer maturation where the temperature is actively reduced from **14.5°C to 2°C**. A single fermentation tank (GT01) consumed **38,805 kWh** across its 27 cooling cycles in the year 2022 and cooling cycles lasted 35-55 hours. But, depending on the operational strategy of the tank, the cooling process could be flexible, with a deadline (the tank must reach the target within the deadline) that is long enough to allow for strategic scheduling. This allows the brewery to shift cooling work into cheaper price periods, as long as the deadline is still met.
 
 <!-- Optimisation reduced energy use by only **1.1%**, but electricity costs by **12.7–14.5%** [1]. -->
 
@@ -29,12 +29,30 @@ This simulated plot from von Hayn (2025) [1] shows the temperature trajectory a 
 ## A Forecast-Based Stochastic MILP-MPC Framework
 
 <mark> 
-This project investigates whether leveraging multi-day electricity price forecasts, beyond the available D+1 day-ahead prices, can improve the cost-effectiveness of fermentation-tank cooling in breweries.
+This project investigates whether leveraging multi-day electricity price forecasts, beyond the available D+1 day-ahead prices, can reduce the electricity costs of fermentation-tank cooling in breweries.
 </mark>
 
-To this end, the project is developing a stochastic MPC framework that incorporates multi-day electricity price forecasts into the optimization of brewery fermentation-tank cooling schedules. The diagram below illustrates the conceptual structure of this framework.
+To this end, the project implements a stochastic MPC framework that incorporates multi-day electricity price forecasts into the optimization of brewery fermentation-tank cooling schedules. The diagram below illustrates the conceptual structure of this framework.
 
-![Conceptual brewery cooling MPC workflow](docs/mermaid-plan-diagram.png)
+<!-- ![Conceptual brewery cooling MPC workflow](docs/mermaid-plan-diagram.png) -->
+
+```mermaid
+flowchart TD
+    E["Cooling power curve"] --> F("MILP optimisation")
+    G["Thermal model"] --> F
+    C["Forecasted or simulated electricity prices"] --> D{"MPC controller"}
+    B["Production deadline"] --> D
+    D --> F
+    F --> H["Cooling ON / OFF schedule"]
+    H --> I["Simulate one(few) time step(s)"]
+    I --> A["Current tank temperature"]
+    A --> G
+
+    classDef blue fill:#022889,stroke:#f7f8fc,stroke-width:2px
+    class F blue
+    class D blue
+```
+
 
 ### Planned approach
 
