@@ -122,7 +122,6 @@ def main() -> None:
         config["validation_stride_days"],
         surcharge_EUR_per_kWh=config["surcharge_EUR_per_kWh"],
         vat_rate=config["vat_rate"],
-        n_boot=config["scenarios"],
     )
     holdout_predictions.to_csv(run / "holdout_predictions.csv")
     (run / "holdout_metrics.json").write_text(
@@ -141,7 +140,7 @@ def main() -> None:
         set_calibration(model, calibration)
         joblib.dump(
             {
-                "forecaster": model,
+                "model": model,
                 "month": month,
                 "cutoff_utc": cutoff.isoformat(),
                 "parameters": best_params,

@@ -1,5 +1,6 @@
 """Load the DVC-managed hourly price and predictor datasets."""
 
+from calendar import week
 from pathlib import Path
 
 import numpy as np
@@ -52,7 +53,14 @@ def load_data(data_dir: Path) -> pd.DataFrame:
 
     data = pd.concat(frames)
 
-    # Reject gaps and invalid values before exposing a continuous hourly series.
+
+    # Filling gaps in weather forecast data with data from previous weeks
+    forecast_columns = [col for col in data.columns if col.endswith("_forecast")]
+    for col in forecast_columns:
+        index_na = data.index[data[col].isna()]
+        data.loc[index_na, col] = data.loc[index_na - pd.Timedelta(weeks=1), col].values
+
+    # Check if any data is still missing after filling gaps from previous weeks
     if data.isna().any().any():
         raise ValueError("Forecast inputs contain missing values")
     data = data.apply(pd.to_numeric, errors="raise")

@@ -5,16 +5,15 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from skforecast.recursive import ForecasterRecursive
 
-from . import LOCAL_TZ
+from .features import PRICE, make_features
 from .metrics import to_gross_EUR_per_kWh
-from forecasting.model import get_forecast_inputs
+from .model import PriceModel
 from forecasting.scenario_reduction import apply_reduction
 
 
 def price_scenarios(
-    forecaster: ForecasterRecursive,
+    model: PriceModel,
     data: pd.DataFrame,
     origin: pd.Timestamp,
     n_scenarios: int,
@@ -27,8 +26,7 @@ def price_scenarios(
     """Generate known and bootstrapped gross-price scenario trajectories.
 
     Args:
-        forecaster: Fitted skforecast forecaster with out-of-sample residuals
-            available for bootstrapping.
+        model: Fitted direct price model calibrated with out-of-sample residuals.
         data: Historical predictor and net-price data indexed by timezone-aware
             UTC timestamps.
         origin: Timezone-aware forecast timestamp. It is converted to UTC for
@@ -57,21 +55,22 @@ def price_scenarios(
     ):
         raise ValueError("Scenario count must be positive and price rates nonnegative")
 
-    history, exog = get_forecast_inputs(data, origin, forecaster.window_size)
-    price_trajectories = forecaster.predict_bootstrapping(
-        steps=len(exog),
-        last_window=history,
-        exog=exog,
-        n_boot=n_scenarios,
-        use_in_sample_residuals=False,
-        use_binned_residuals=False,
-        random_state=seed,
+    if model.residuals is None:
+        raise ValueError("Model needs out-of-sample residuals to generate scenarios")
+
+    # Draw independent residuals around the direct mean prediction for D+2 and D+3.
+    features = make_features(data, origin)
+    rng = np.random.default_rng(seed)
+    draws = rng.choice(model.residuals, size=(len(features), n_scenarios), replace=True)
+    price_trajectories = pd.DataFrame(
+        model.predict(features)[:, None] + draws,
+        index=features.index,
     )
 
     # Prepend published prices so every trajectory has the same known prefix.
-    start = origin.tz_convert(LOCAL_TZ).tz_convert("UTC") 
-    known = data.loc[start:exog.index[0] - pd.Timedelta(hours=1), "price_EUR_per_MWh"]
-    expected = pd.date_range(start, exog.index[0], freq="h", inclusive="left")
+    start = origin.tz_convert("UTC")
+    known = data.loc[start : features.index[0] - pd.Timedelta(hours=1), PRICE]
+    expected = pd.date_range(start, features.index[0], freq="h", inclusive="left")
     if not known.index.equals(expected):
         raise ValueError("Published prices do not cover the known part of the horizon")
 

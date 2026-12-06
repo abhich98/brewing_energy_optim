@@ -210,7 +210,7 @@ def main() -> None:
             raise ValueError(f"Snapshot is not valid at {origin}")
 
         gross_prices_EUR_per_kWh, probabilities = price_scenarios(
-            snapshot["forecaster"],
+            snapshot["model"],
             data,
             origin,
             config["scenarios"],
