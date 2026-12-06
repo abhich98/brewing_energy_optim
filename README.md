@@ -65,15 +65,13 @@ flowchart TD
     builds the horizon from the price vintage (D+1 known, D+2/D+3 scenarios), capped by the deadline;
 
 - **MILP optimisation (two-stage stochastic).** The MILP (Mixed-Integer Linear Programming) optimiser chooses when cooling is on or off to minimise the expected electricity cost across all scenarios. The first $K$ hours (the first-stage decisions) of the plan are the same in every scenario since the prices for these hours are known. Later hours (the second-stage decisions) can differ by scenario.
+    - uses the **thermal model** and the **cooling power curve** as its constraints.
     - minimises the expected electricity cost below. Here, $p_{s,t}$ is price in EUR/kWh, $v_{s,t}$ is applied power in kW and $\Delta t_t$ is time in seconds for each scenario $s$ and time step $t$. $\mathrm{EER}$ is the energy efficiency ratio.
+    
     $$
     \sum_{s=0}^{S-1}\pi_s\sum_{t=0}^{N-1}
     p_{s,t}\frac{v_{s,t}\Delta t_t}{3600\,\mathrm{EER}}.
     $$
-
-    
-    
-    - uses the **thermal model** and the **cooling power curve** as its constraints.
 
 - **Thermal model (inside the MILP).** Forward-Euler discretisation of the tank temperature dynamics, describing how the tank temperature changes. Cooling removes heat, and heat leaks in from the warmer surroundings, which is modelled as a linear exchange with the ambient temperature, following von Hayn (2025) [1]. It is a prediction model and is not checked against the FMU's internal workings [see STOCHASTIC_COOLING_MILP.md](docs/STOCHASTIC_COOLING_MILP.md).
 - **Cooling power curve.** The empirical cooling capacity $q(T)$ as a function of tank temperature, i.e., the amount of cooling power the system can deliver at each tank temperature. The optimiser uses this curve as a limit on how much cooling it can schedule.
