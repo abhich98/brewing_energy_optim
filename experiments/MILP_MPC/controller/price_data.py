@@ -30,7 +30,11 @@ def load_hourly_prices(env: VecEnv, price_file: str) -> pd.DataFrame:
     scenario_dir = env.get_attr("path_scenarios")[0]
     if scenario_dir is None:
         raise ValueError("The scenario data directory must be configured for prices.")
-    path = Path(scenario_dir) / price_file
+    return read_hourly_prices(Path(scenario_dir) / price_file)
+
+
+def read_hourly_prices(path: str | Path) -> pd.DataFrame:
+    """Read a price CSV in EUR/MWh and return EUR/kWh with a UTC index."""
     prices = pd.read_csv(path, parse_dates=["datetime"]).set_index("datetime")["ENTSOE-DEU-LUX_Price"]
     if prices.index.tz is None:
         prices.index = prices.index.tz_localize(LOCAL_TZ, ambiguous="infer", nonexistent="raise")

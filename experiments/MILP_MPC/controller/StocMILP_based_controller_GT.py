@@ -6,6 +6,7 @@ from bisect import bisect_right
 from datetime import timedelta
 import json
 from math import isfinite
+from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
@@ -28,9 +29,11 @@ from cooling_model.milp import CoolingConfig
 from cooling_model.stochastic_milp import StochasticCoolingConfig
 from cooling_model.stochastic_milp_scip import SCIPStochasticCoolingOptimizer, validate_solver_settings
 from forecasting import LOCAL_TZ
+from forecasting.scenario_reduction import load_price_simulation_config, parse_price_simulation_config
 from forecasting.simulator import price_scenarios, published_until
 
 logger = get_logger().getChild(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
 def get_intermediate_target_temperature(
@@ -74,7 +77,7 @@ class StochasticCoolingController(RuleBased):
         verbose: int = 1,
         *,
         cooling_milp: Mapping[str, Any],
-        price_scenario_simulator: Mapping[str, Any],
+        price_simulation_config: str | Mapping[str, Any],
         price_file: str,
 
         interval_duration_s: float = 3600,
@@ -138,6 +141,7 @@ class StochasticCoolingController(RuleBased):
             raise ValueError("Temperature deviation and target temperature offset must be finite and nonnegative.")
         if (
             not isinstance(intermediate_target_power, (int, float))
+            or isinstance(intermediate_target_power, bool)
             or not isfinite(intermediate_target_power)
             or intermediate_target_power <= 0
         ):
@@ -158,7 +162,10 @@ class StochasticCoolingController(RuleBased):
         # Cooling decisions per scenario from the last accepted solve, keyed by interval end env step.
         self._previous_plan: dict[int, list[int]] = {}
         self.optim_model_parameters = dict(cooling_milp)
-        self.price_simulator_parameters = dict(price_scenario_simulator)
+        if isinstance(price_simulation_config, str):
+            self.price_simulator_parameters = load_price_simulation_config(PROJECT_ROOT / price_simulation_config)
+        else:
+            self.price_simulator_parameters = parse_price_simulation_config(dict(price_simulation_config))
 
         self.breakpoint_resolution = float(self.optim_model_parameters.pop("max_temperature_breakpoints_res_K"))
         if not isfinite(self.breakpoint_resolution) or self.breakpoint_resolution <= 0:
@@ -228,7 +235,7 @@ class StochasticCoolingController(RuleBased):
         if issue_origin == self._scenario_issue_origin:
             return False
 
-        parameters = dict(self.price_simulator_parameters)
+        parameters = dict(self.price_simulator_parameters["generator"])
         parameters["seed"] += issue_origin.date().toordinal()
         scenarios, probabilities = price_scenarios(
             None,
@@ -237,6 +244,7 @@ class StochasticCoolingController(RuleBased):
             surcharge_EUR_per_kWh=0,
             vat_rate=0,
             price_basis="gross",
+            reduction=self.price_simulator_parameters["reduction"],
             **parameters,
         )
 

@@ -1,6 +1,7 @@
 """Provide known and probabilistic gross electricity prices to MPC."""
 
 from math import isfinite
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -9,6 +10,7 @@ from skforecast.recursive import ForecasterRecursive
 from . import LOCAL_TZ
 from .metrics import to_gross_EUR_per_kWh
 from forecasting.model import get_forecast_inputs
+from forecasting.scenario_reduction import apply_reduction
 
 
 def price_scenarios(
@@ -19,6 +21,8 @@ def price_scenarios(
     seed: int,
     surcharge_EUR_per_kWh: float,
     vat_rate: float,
+    *,
+    reduction: dict[str, Any] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Generate known and bootstrapped gross-price scenario trajectories.
 
@@ -33,6 +37,8 @@ def price_scenarios(
         seed: Random seed used to reproduce the sampled scenarios.
         surcharge_EUR_per_kWh: Nonnegative fixed surcharge added to net EUR/kWh.
         vat_rate: Nonnegative VAT rate applied when the price subtotal is positive.
+        reduction: Optional scenario-reduction block; when enabled, the bootstrap
+            trajectories are reduced to weighted representatives.
 
     Returns:
         A pair of dataframes: gross EUR/kWh trajectories indexed by hourly UTC
@@ -89,4 +95,4 @@ def price_scenarios(
             "probability": np.full(n_scenarios, 1 / n_scenarios),
         }
     )
-    return gross_prices_EUR_per_kWh, probabilities
+    return apply_reduction(gross_prices_EUR_per_kWh, probabilities, reduction, seed)

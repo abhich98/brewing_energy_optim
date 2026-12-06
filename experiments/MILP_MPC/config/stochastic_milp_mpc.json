@@ -6,7 +6,7 @@
     "norm_wrapper_reward": false
   },
   "paths": {
-    "relpath_scenarios": "/media/cheeko/6E92406092402EC1/Abhilash/github/rule-based-operation-strategy/experiments/rule-based-optimization/data",
+    "relpath_scenarios": "data",
     "relpath_results": "results"
   },
   "settings": {
@@ -18,19 +18,19 @@
     "seed": 1
   },
   "environment_specific": {
-    "scenario_time_begin": "2022-01-06 23:15",
-    "scenario_time_end": "2022-01-10 23:15",
+    "scenario_time_begin": "2025-01-06 23:15",
+    "scenario_time_end": "2025-01-10 23:15",
     "temp_start_storage": 287.65,
     "min_temp_storage": 275.15,
     "max_temp_storage": 287.65,
     "V_Gaertank": 460,
     "h_Gaertank": 22.75,
-    "ambient_file": "Ambient_Temperature_2022.csv",
+    "ambient_file": "Ambient_Temperature_2022_(mapped_to_2025).csv",
     "stop_at_target": true,
     "plot_results": true
   },
   "agent_specific": {
-    "price_file": "day_ahead_prices_2022_with_taxes.csv",
+    "price_file": "day_ahead_prices_2025_with_taxes.csv",
     "interval_duration_s": 3600,
     "reoptimization_after": 5,
     "temperature_deviation_threshold_K": 0.3,
@@ -43,14 +43,21 @@
       "save_diagnostics": true,
       "use_heuristic_start": true
     },
-    "price_scenario_simulator": {
-      "n_scenarios": 5,
-      "seed": 1,
-      "mae_EUR_per_kWh": 0.025,
-      "forecast_mean_mae_EUR_per_kWh": 0.01,
-      "jump_probability": 0.05,
-      "jump_size_EUR_per_kWh": 0.1,
-      "negative_price_policy": "floor_zero"
+    "price_simulation_config": {
+      "generator": {
+        "n_scenarios": 500,
+        "seed": 1,
+        "mae_EUR_per_kWh": 0.05,
+        "phi": 0.9,
+        "negative_price_policy": "floor_zero"
+      },
+      "reduction": {
+        "enabled": true,
+        "n_representatives": 5,
+        "target_weights": [0.15, 0.25, 0.25, 0.3, 0.05],
+        "restarts": 3,
+        "max_iter": 100
+      }
     },
     "cooling_milp": {
       "max_temperature_breakpoints_res_K": 4.0,
