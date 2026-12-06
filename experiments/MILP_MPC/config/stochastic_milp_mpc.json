@@ -40,10 +40,12 @@
     "solver": {
       "time_limit_s": 90,
       "relative_gap": 0.05,
-      "save_diagnostics": true,
+      "save_diagnostics": false,
       "use_heuristic_start": true
     },
-    "price_simulation_config": {
+    "price_scenario_source": "forecaster",
+    "price_forecast_training_run": "results/price_forecasting/training-9b324a79637c",
+    "price_scenario_config": {
       "generator": {
         "n_scenarios": 500,
         "seed": 1,

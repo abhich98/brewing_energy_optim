@@ -9,6 +9,7 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Mapping
 
+import joblib
 import numpy as np
 import pandas as pd
 from eta_utility import get_logger
@@ -29,7 +30,9 @@ from cooling_model.milp import CoolingConfig
 from cooling_model.stochastic_milp import StochasticCoolingConfig
 from cooling_model.stochastic_milp_scip import SCIPStochasticCoolingOptimizer, validate_solver_settings
 from forecasting import LOCAL_TZ
-from forecasting.scenario_reduction import load_price_simulation_config, parse_price_simulation_config
+from forecasting.data import load_data
+from forecasting.provider import price_scenarios as forecaster_price_scenarios
+from forecasting.scenario_reduction import load_price_scenario_config, parse_price_scenario_config
 from forecasting.simulator import price_scenarios, published_until
 
 logger = get_logger().getChild(__name__)
@@ -77,8 +80,10 @@ class StochasticCoolingController(RuleBased):
         verbose: int = 1,
         *,
         cooling_milp: Mapping[str, Any],
-        price_simulation_config: str | Mapping[str, Any],
+        price_scenario_config: str | Mapping[str, Any],
         price_file: str,
+        price_scenario_source: str = "oracle",
+        price_forecast_training_run: str | None = None,
 
         interval_duration_s: float = 3600,
         # Retry suboptimal or failed solves after completed MPC intervals.
@@ -162,10 +167,10 @@ class StochasticCoolingController(RuleBased):
         # Cooling decisions per scenario from the last accepted solve, keyed by interval end env step.
         self._previous_plan: dict[int, list[int]] = {}
         self.optim_model_parameters = dict(cooling_milp)
-        if isinstance(price_simulation_config, str):
-            self.price_simulator_parameters = load_price_simulation_config(PROJECT_ROOT / price_simulation_config)
+        if isinstance(price_scenario_config, str):
+            self.price_scenario_parameters = load_price_scenario_config(PROJECT_ROOT / price_scenario_config)
         else:
-            self.price_simulator_parameters = parse_price_simulation_config(dict(price_simulation_config))
+            self.price_scenario_parameters = parse_price_scenario_config(dict(price_scenario_config))
 
         self.breakpoint_resolution = float(self.optim_model_parameters.pop("max_temperature_breakpoints_res_K"))
         if not isfinite(self.breakpoint_resolution) or self.breakpoint_resolution <= 0:
@@ -207,6 +212,21 @@ class StochasticCoolingController(RuleBased):
         # predicted temperatures at the plan’s interval boundaries, used to compare against observed temperatures.
         self._plan_temperatures: list[float] = []
 
+        if price_scenario_source not in {"oracle", "forecaster"}:
+            raise ValueError("price_scenario_source must be 'oracle' or 'forecaster'.")
+        self.price_scenario_source = price_scenario_source
+        self.price_forecast_training_run: Path | None = None
+        self.forecast_data: pd.DataFrame | None = None
+        self._forecast_snapshots: dict[str, dict[str, Any]] = {}
+        if price_scenario_source == "forecaster":
+            if price_forecast_training_run is None:
+                raise ValueError("forecaster scenarios require price_forecast_training_run.")
+            self.price_forecast_training_run = PROJECT_ROOT / price_forecast_training_run
+            forecast_config = json.loads((self.price_forecast_training_run / "config.json").read_text(encoding="utf-8"))
+            self.forecast_surcharge_EUR_per_kWh = float(forecast_config["surcharge_EUR_per_kWh"])
+            self.forecast_vat_rate = float(forecast_config["vat_rate"])
+            self.forecast_data = load_data(PROJECT_ROOT / forecast_config["data_dir"])
+
         # Cached price scenarios and their metadata for the current issue origin
         self._scenario_issue_origin: pd.Timestamp | None = None
         self._scenario_prices: pd.DataFrame | None = None
@@ -235,18 +255,27 @@ class StochasticCoolingController(RuleBased):
         if issue_origin == self._scenario_issue_origin:
             return False
 
-        parameters = dict(self.price_simulator_parameters["generator"])
+        parameters = dict(self.price_scenario_parameters["generator"])
         parameters["seed"] += issue_origin.date().toordinal()
-        scenarios, probabilities = price_scenarios(
-            None,
-            self.hourly_prices,
-            issue_origin,
-            surcharge_EUR_per_kWh=0,
-            vat_rate=0,
-            price_basis="gross",
-            reduction=self.price_simulator_parameters["reduction"],
-            **parameters,
-        )
+        if getattr(self, "price_scenario_source", "oracle") == "forecaster":
+            scenarios, probabilities = self._forecast_scenarios(
+                issue_origin,
+                parameters["seed"],
+                parameters["n_scenarios"],
+                self.price_scenario_parameters["reduction"],
+                parameters.get("negative_price_policy", "floor_zero"),
+            )
+        else:
+            scenarios, probabilities = price_scenarios(
+                None,
+                self.hourly_prices,
+                issue_origin,
+                surcharge_EUR_per_kWh=0,
+                vat_rate=0,
+                price_basis="gross",
+                reduction=self.price_scenario_parameters["reduction"],
+                **parameters,
+            )
 
         self._scenario_issue_origin = issue_origin
         self._scenario_prices = scenarios
@@ -255,6 +284,49 @@ class StochasticCoolingController(RuleBased):
         self._scenario_end = scenarios.index[-1] + pd.Timedelta(hours=1)
         logger.info("Cached price scenarios issued at %s through %s", issue_origin, self._scenario_end)
         return True
+
+    def _forecast_scenarios(
+        self,
+        issue_origin: pd.Timestamp,
+        seed: int,
+        n_scenarios: int,
+        reduction: dict[str, Any] | None,
+        negative_price_policy: str,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Generate gross scenarios from the snapshot valid at the issue origin."""
+        if self.price_forecast_training_run is None or self.forecast_data is None:
+            raise RuntimeError("Forecaster scenarios require a forecast training run.")
+        if negative_price_policy not in {"floor_zero", "reject"}:
+            raise ValueError("negative_price_policy must be 'floor_zero' or 'reject'.")
+
+        month = issue_origin.tz_convert(LOCAL_TZ).strftime("%Y-%m")
+        snapshot = self._forecast_snapshots.get(month)
+        if snapshot is None:
+            snapshot = joblib.load(self.price_forecast_training_run / "snapshots" / f"{month}.joblib")
+            if snapshot["month"] != month:
+                raise ValueError(f"Snapshot {month} is labelled {snapshot['month']}.")
+            self._forecast_snapshots[month] = snapshot
+        if pd.Timestamp(snapshot["cutoff_utc"]) > issue_origin:
+            raise ValueError(f"Forecast snapshot {month} is not valid at {issue_origin}.")
+
+        scenarios, probabilities = forecaster_price_scenarios(
+            snapshot["model"],
+            self.forecast_data,
+            issue_origin,
+            n_scenarios,
+            seed,
+            self.forecast_surcharge_EUR_per_kWh,
+            self.forecast_vat_rate,
+            reduction=reduction,
+        )
+
+        negative = int((scenarios < 0).to_numpy().sum())
+        if negative and negative_price_policy == "reject":
+            raise ValueError(f"{negative} forecast gross prices are negative.")
+        if negative:
+            logger.warning("Floored %s negative forecast gross prices to zero.", negative)
+            scenarios = scenarios.clip(lower=0)
+        return scenarios, probabilities
 
     def _horizon_end_env_step(self, env_step: int) -> int:
         """End the horizon at the active vintage boundary or episode deadline."""

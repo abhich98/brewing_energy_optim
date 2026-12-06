@@ -147,14 +147,14 @@ def validate_reduction_config(reduction: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def load_price_simulation_config(path: str | Path) -> dict[str, Any]:
+def load_price_scenario_config(path: str | Path) -> dict[str, Any]:
     """Load the price-simulation JSON with ``generator`` and optional ``reduction`` blocks."""
     with Path(path).open(encoding="utf-8") as handle:
         config = json.load(handle)
-    return parse_price_simulation_config(config)
+    return parse_price_scenario_config(config)
 
 
-def parse_price_simulation_config(config: Any) -> dict[str, Any]:
+def parse_price_scenario_config(config: Any) -> dict[str, Any]:
     """Validate an in-memory price-simulation mapping and apply reduction defaults."""
     if not isinstance(config, dict):
         raise ValueError("Price simulation config must be a JSON object.")
