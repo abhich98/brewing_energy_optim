@@ -32,19 +32,22 @@ This simulated plot from von Hayn (2025) [1] shows the temperature trajectory a 
 This project investigates whether leveraging multi-day electricity price forecasts, beyond the available D+1 day-ahead prices, can reduce the electricity costs of fermentation-tank cooling in breweries.
 </mark>
 
-To this end, the project implements a stochastic MPC framework that incorporates multi-day electricity price forecasts into the optimization of brewery fermentation-tank cooling schedules. The diagram below illustrates the conceptual structure of this framework.
-
+To this end, the project implements a **stochastic MPC** framework that incorporates multi-day electricity price forecasts into the optimization of brewery fermentation-tank cooling schedules. The diagram below illustrates the conceptual structure of this framework.
+%% should try putting this more to the left below cooling curve.
 <!-- ![Conceptual brewery cooling MPC workflow](docs/mermaid-plan-diagram.png) -->
 
 ```mermaid
 flowchart TD
     E["Cooling power curve"] --> F("MILP optimisation")
+    %% should try putting this more to the left below cooling curve.
     G["Thermal model"] --> F
     C["Forecasted or simulated electricity prices"] --> D{"MPC controller"}
     B["Production deadline"] --> D
     D --> F
     F --> H["Cooling ON / OFF schedule"]
+    %% may be this should go under the controller
     H --> I["Simulate one(few) time step(s)"]
+    %% may be this should also go to the controller
     I --> A["Current tank temperature"]
     A --> G
 
@@ -54,19 +57,36 @@ flowchart TD
 ```
 
 
-### Planned approach
+- **Forecasted or simulated prices.** Electricity prices for the next day (D+1) are published before 13:00 each day, so they are treated as known. Prices for the two following days (D+2 and D+3) are unknown. They are represented by a few possible price scenarios, each with a probability. For experiments, these scenarios can be simulated to control the level of uncertainty [see PRICE_FORECASTING.md](docs/PRICE_FORECASTING.md).
 
-- **Known and uncertain prices.** Day-ahead prices already published at the forecast time are treated as known. Prices for D+2 and D+3 are uncertain and are represented by a small set of weighted price scenarios, each with a probability. Future realised prices are never used as inputs to the forecast.
-- **Two-stage decisions.** The cooling actions for the first configurable period (planned as 24 hours) are shared by all scenarios, because they must be committed before the later prices are known. Later actions may differ by scenario. The MILP minimises the expected electricity cost across scenarios, so it accounts for how the first-stage decisions affect later, scenario-specific cooling.
-- **Two kinds of temperature requirement.** If the prediction horizon ends before the deadline, the controller sets an *intermediate milestone*: a temperature upper bound that follows a fourth-power cooling curve, with a configurable tolerance. If the deadline falls within the horizon, the MILP must reach the target by the deadline with no tolerance above the target. Neither requirement is a soft penalty. Meeting a milestone does not guarantee that the deadline can still be met.
-- **Rolling horizon.** Only the first shared action is applied to the plant. The controller then re-observes the tank, updates the forecasts, and re-solves at the next decision point.
-- **Physics model.** Tank temperature follows the cooling-capacity curve and a linear heat exchange with the ambient temperature, $UA(T_{\mathrm{ambient}}-T)$, following von Hayn (2025) [1]. This is a prediction model, not a verified description of the FMU's internals.
-- **Forecasting.** XGBoost price forecasting uses chronological training and validation, offline monthly snapshots for 2025 and bootstrapped price paths. See [docs/PRICE_FORECASTING.md](docs/PRICE_FORECASTING.md) for run instructions and assumptions.
+- **MPC controller.** The controller, a closed-loop supervisor, runs the FMU cooling tank simulation and solves the MILP at each planning step to obtain the *optimal* cooling ON/OFF schedule. 
+    - builds the horizon from the price vintage (D+1 known, D+2/D+3 scenarios);
+    - If the deadline falls outside the planning horizon, it sets an *intermediate temperature milestone* instead of the final target.
+    - passes the measured tank temperature and the price vintage to the optimiser; applies the optimiser's first-stage action.
+    - re-plans when the tank temperature drifts from the prediction, when new prices arrive, or after a set number of hours.
+    builds the horizon from the price vintage (D+1 known, D+2/D+3 scenarios), capped by the deadline;
 
-### Current status
+- **MILP optimisation (two-stage stochastic).** The MILP (Mixed-Integer Linear Programming) optimiser chooses when cooling is on or off to minimise the expected electricity cost across all scenarios. The first $K$ hours (the first-stage decisions) of the plan are the same in every scenario since the prices for these hours are known. Later hours (the second-stage decisions) can differ by scenario.
+    - minimises the expected electricity cost below. Here, $p_{s,t}$ is price in EUR/kWh, $v_{s,t}$ is applied power in kW and $\Delta t_t$ is time in seconds for each scenario $s$ and time step $t$. $\mathrm{EER}$ is the energy efficiency ratio.
+    $$
+    \sum_{s=0}^{S-1}\pi_s\sum_{t=0}^{N-1}
+    p_{s,t}\frac{v_{s,t}\Delta t_t}{3600\,\mathrm{EER}}.
+    $$
 
-- Implemented: standalone Pyomo and native SCIP stochastic cooling MILPs, input validation, forecast scripts and tests. The SCIP model supports a validated heuristic warm start and configurable optimality-gap acceptance.
-- Planned: the stochastic MPC controller and the FMU integration runner.
+    
+    
+    - uses the **thermal model** and the **cooling power curve** as its constraints.
+
+- **Thermal model (inside the MILP).** Forward-Euler discretisation of the tank temperature dynamics, describing how the tank temperature changes. Cooling removes heat, and heat leaks in from the warmer surroundings, which is modelled as a linear exchange with the ambient temperature, following von Hayn (2025) [1]. It is a prediction model and is not checked against the FMU's internal workings [see STOCHASTIC_COOLING_MILP.md](docs/STOCHASTIC_COOLING_MILP.md).
+- **Cooling power curve.** The empirical cooling capacity $q(T)$ as a function of tank temperature, i.e., the amount of cooling power the system can deliver at each tank temperature. The optimiser uses this curve as a limit on how much cooling it can schedule.
+- **Production deadline and target.** The tank must reach the target temperature by the production deadline. If the deadline falls within the planning window, the optimiser must reach the target by then. If the deadline falls outside the planning window, the controller sets an intermediate milestone for the optimiser following a curve. Meeting a milestone does not guarantee that the deadline can still be met. **The run/episode stops once the final temperature is at or below the target**.
+- **Cooling ON / OFF schedule.** The binary plan from the MILP. The controller carries out only the hours (the first-stage window where the prices are known) that all scenarios share. Later hours are predictions and are re-planned later.
+- **Simulate one (few) time step(s).** The plant (the FMU simulation) advances by a short time step using the chosen action. The controller checks the state after each step.
+- **Current tank temperature.** The measured temperature from the FMU. It is the start state for the next solve and is compared with the prediction to decide whether to re-solve.
+
+## Experiments and Results
+
+
 
 ## Installation details
 
