@@ -11,7 +11,7 @@ Fermentation-tank temperature control is a critical part of beer fermentation, m
 
 ![Veltins tank temperature profile](docs/Adrian_translated_fig_7_3.jpg)
 
-This figure with translated text shows the temperature profile of the Veltins fermentation tank as reported in von Hayn (2025) [1].
+This figure with translated text shows the temperature profile of the Veltins fermentation tank (Gartank) as reported in von Hayn (2025) [1].
 
 ### The Main Cooling Phase
 This project focuses on the **main cooling phase**, identified in the thesis by von Hayn (2025) [1] as the period after beer maturation where the temperature is actively reduced from **14.5°C to 2°C**. A single fermentation tank (GT01) consumed **38,805 kWh** across its 27 cooling cycles in the year 2022 and cooling cycles lasted 35-55 hours. But, depending on the operational strategy of the tank, the cooling process could be flexible, with a deadline (the tank must reach the target within the deadline) that is long enough to allow for strategic scheduling. This allows the brewery to shift cooling work into cheaper price periods, as long as the deadline is still met.
@@ -30,10 +30,8 @@ This simulated plot from von Hayn (2025) [1] shows the temperature trajectory a 
 
 <mark> 
 This project investigates whether leveraging multi-day electricity price forecasts, beyond the available D+1 day-ahead prices, can reduce the electricity costs of fermentation-tank cooling in breweries.
-</mark>
+</mark> To this end, the project implements a **stochastic MPC** framework that incorporates multi-day electricity price forecasts into the optimization of brewery fermentation-tank cooling schedules. The diagram below illustrates the conceptual structure of this framework.
 
-To this end, the project implements a **stochastic MPC** framework that incorporates multi-day electricity price forecasts into the optimization of brewery fermentation-tank cooling schedules. The diagram below illustrates the conceptual structure of this framework.
-%% should try putting this more to the left below cooling curve.
 <!-- ![Conceptual brewery cooling MPC workflow](docs/mermaid-plan-diagram.png) -->
 
 ```mermaid
@@ -85,8 +83,77 @@ flowchart TD
 - **Current tank temperature.** The measured temperature from the FMU. It is the start state for the next solve and is compared with the prediction to decide whether to re-solve.
 
 ## Experiments and Results
+The project uses the **Rule-Based MPC (RBMPC)** from von Hayn (2025) [1] as its baseline controller for comparison with the stochastic cooling MILP controller. The data, code, and FMU files were downloaded from the TU Darmstadt data repository: [link](https://tudatalib.ulb.tu-darmstadt.de/items/1c2145d5-70e1-4125-8b83-6fece3867bad). The dissertation provides and analyzes data from 2022-2024.
 
+**The current project evaluates the performance of the stochastic cooling MILP controller using data from the year 2025.** To this end, I ran the RBMPC baseline and the stochastic cooling MILP controller on the 2025 data.
 
+> **NOTE**: The performance comparison of RBMPC and this project's stochastic cooling MILP controller may not be completely fair, as the baseline controller incorporates multiple constraints and heuristics that are not present in the stochastic cooling MILP controller. The project does not claim improvement over the baseline.
+
+### Cooling cycles at Veltnis (2022)
+![Cooling cycle durations (time from start to deadline) at Veltnis in 2022](docs/ref_vs_opt_durations.png)
+
+In this figure, the histogram on the left shows the actual elapsed time (in hours) between the tank temperature reaching 14.5°C and reaching 2°C during the main cooling phase of fermentation tank GT01 at Veltnis in 2022. The durations range from from 34 to 57 hours. For example, cycle 8 took 55.25 hours, while cycle 24 took only 34 hours. The cycle-to-cycle variations could be either from operational interruptions, differences in initial conditions, or other production factors. 
+
+**The histogram on the right** shows the imagined/**possible cycle durations**, with deadline extended based on production flexibility considering tank emptying, cleaning, and other operational constraints that follow the main cooling phase [1].
+
+The same start and deadlines are mapped to the 2025 data (electricity prices) to evaluate the stochastic cooling MILP controller in this project.
+
+### 2025 Electricity Prices and Price Scenarios
+
+The 2025 gross-price series was created from net ENTSO-E day-ahead prices by
+adding a fixed €0.033/kWh for taxes and levies, then applying 19% VAT when the
+subtotal is positive. These are provisional industrial tariff assumptions.
+
+For controller experiments with simulated price scenarios, the scenario simulator uses realized gross prices
+as its baseline (so these are oracle-backed simulations, not deployable
+forecasts). It keeps published prices unchanged and adds correlated Gaussian
+AR(1) errors to the unknown D+2/D+3 hours. The MAE controls the error magnitude,
+while the AR(1) coefficient controls how errors persist between hours. In this
+example, 500 paths are reduced to five weighted scenarios; the plot uses an
+MAE of 0.05 EUR/kWh.
+
+![Realized prices and five simulated price scenarios, with MAE 0.05 EUR/kWh](docs/price_scenarios_MEA05.png)
+
+See [Price Forecasting](docs/PRICE_FORECASTING.md) for the calculation,
+assumptions, and scenario-generation details.
+
+### Gartank (fermentation tank) experiments with 2025 Data (26 cooling cycles)
+
+The following table shows the costs incurred for the 26 cooling cycles at Gartank with the 2025 electricity prices. One cycle was discarded as it was not reproducible. The **reference cost** corresponds to the baseline scenario without optimization and the **optimized cost** corresponds to the scenario with the applied controller and *possible cycle duration adjustments*. MEA refers to the mean absolute error used in the price scenario simulations for the periods when the prices are unknown (D+2/D+3 hours). The MEA is chosen based on the expected accuracy of a day-ahead price forecaster from my personal experience and online blogs [3]. Since, RBMPC does not rely on price forecasts, its MAE is marked as NA.
+
+| Controller | MAE (EUR/kWh) | Reference Cost (EUR) | Optimized Cost (EUR) | Reduction % | Energy Consumption (kWh, optimized/reference) |
+|------------|------------|---------------|----------------|----------------|----------------|
+| RBMPC [1] | NA | 5536.01 | 4553.91 | 17.7 | 37381 / 37028 |
+| **Stochastic Cooling MILP Controller** | 0.025 | 5523.15* | 4481.93 | 18.8 | 37315 / 37496 |
+
+The Rule-Based MPC (RBMPC) controller as expected performs already well, achieving a significant cost reduction compared even without the knowledge of future unpublished prices. The Stochastic Cooling MILP Controller managed to match and slightly outperform the RBMPC, using the stochastic cost optimization approach to account for the uncertainty in future electricity prices. But, in this experiment, the effectiveness of latter approach is limited because of the cycle durations. On a given day D at 13:00, the controller has access to published prices till the end of D+1, and forecasted/simulated prices D+2 and D+3, which in total add up to 35+48=**83** (published + forecasted) hours. But, the as can be seen in the histogram of cycle durations, many cycles are shorter than this horizon, limiting the potential benefit of the stochastic optimization.
+
+*The small difference in reference costs between the two controllers could be due to differences between this project's implementation and the RBMPC implementation or to differences in how the simulation handles the attainment of target temperatures.
+
+<!-- Total;2025;opt;142.5767108555375;37496.955264692704;4481.925519502154
+Total;2025;ref;149.67325198291638;37315.9064626336;5523.154984918766 -->
+
+### Gartank (fermentation tank) experiments with a minimum of 72 hours cooling duration
+
+In the spirit of identifying actions that can reduce the costs and the potential benefits of stochastic optimization, the cooling cycles were modified to have a minimum duration of 72 hours. This ensures that the stochastic optimization has a longer horizon to work with, potentially increasing its effectiveness compared to the original experiment with shorter cycles.
+
+![Cycle Durations with Minimum 72 Hours](docs/ref_vs_min72_durations.png)
+
+| Controller | MAE (EUR/kWh) | Reference Cost (EUR) | Optimized Cost (EUR) | Reduction % | Energy Consumption (kWh, optimized/reference) |
+|------------|------------|---------------|----------------|----------------|----------------|
+| RBMPC [1] | NA | 5536.01 | 4478.62 | 19.1 | 37381 / 37426 |
+| **Stochastic Cooling MILP Controller** | 0.025 | 5523.15* | 4150.44 | **24.8** | 37315 / 37526 |
+
+<!-- Total;2025;opt;142.8953729390212;37526.92977482533;4150.442813737425
+Total;2025;ref;149.67325198291638;37315.9064626336;5523.154984918766 -->
+
+With the 72-hour minimum, the Stochastic Cooling MILP Controller's reduction rises from 18.8% to 24.8%, and its lead over RBMPC grows from 1.1 to 5.7 percentage points, or about EUR 328 in optimized cost. Longer cycles let the optimizer use more of the 83-hour price horizon, which the shorter cycles in the previous experiment left largely unused. The controller also consumes slightly more energy than the reference (37526 vs 37315 kWh), so the savings come mainly from shifting cooling to lower-price hours rather than from reducing consumption. These results come from a single run at an MAE of 0.025 EUR/kWh and should be read as indicative. A sensitivity analysis over the MAE and the number of scenarios would be needed to confirm how robust this gain is.
+
+## Future Work
+
+- Investigate the impact of uncertainty in electricity prices on the performance of the stochastic cooling MILP controller. The uncertainty in price forecasts is modelled using MAE (Mean Absolute Error).
+- Perform the experiments with actual forecaster predictions instead of relying on simulation to check the controller's performance.
+- Benchmark the time consumed by the stochastic cooling MILP controller to evaluate its computational efficiency.
 
 ## Installation details
 
@@ -107,3 +174,4 @@ The bundled FMU includes a Linux binary as well as a Windows binary.
 
 1. Adrian von Hayn, 2025. Dissertation: Regelbasierte Energiekostenoptimierung industrieller Kälteversorgungssysteme durch Reaktion auf volatile Strompreise am Beispiel des Brauprozesses.
 2. Elizabeth J. Lodolo, Johan L.F. Kock, Barry C. Axcell, Martin Brooks, The yeast Saccharomyces cerevisiae– the main character in beer brewing, FEMS Yeast Research, Volume 8, Issue 7, November 2008, Pages 1018–1036, https://doi.org/10.1111/j.1567-1364.2008.00433.x
+3. https://www.electricitymaps.com/resources/case-studies/re-twin-energy-measures-how-much-a-better-day-ahead-forecast-is-worth-to-a-battery
