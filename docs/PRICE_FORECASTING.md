@@ -64,9 +64,8 @@ when $p_t^{\mathrm{spot}}+3.3 > 0$, $VAT$ is 0 otherwise. Here $p_t^{\mathrm{spo
 - [Enplify – Electricity ancillary charges 2025](https://www.enplify.de/storage/uploads/f1cfad16-f333-4913-8091-cd3db9c4defa/enp_Nebenkosten-2025_Netzentgelte-final_2025-01-07.pdf?utm_source=chatgpt.com) – rates and consumption categories.
 
 
-*SOUNDS GOOD, NEED TO CHECK WITH THE GERMAN SOURCES FOR ACCURACY*
+*SOUNDS GOOD, NEED TO CHECK WITH THE REFERENCED GERMAN SOURCES FOR ACCURACY*
 
----
 
 ## Forecasting pipeline
 
@@ -219,20 +218,25 @@ through D+3. This boundary comes from
 from an assumed fixed count of first-stage intervals. The reference CSV must
 cover the complete vintage even when the FMU episode ends earlier.
 
-For each unknown hour, the simulator first shifts the realized gross price by
-an independent zero-mean Gaussian error shared across all scenarios. Its
-standard deviation is `forecast_mean_mae_EUR_per_kWh * sqrt(pi/2)`. This
-parameter defaults to zero. The result is the simulated forecast mean, which
-can differ from the actual price.
+For each unknown hour, every scenario path adds a stationary AR(1) Gaussian
+error `e_t = phi * e_{t-1} + eps_t` to the realized gross price. The marginal
+standard deviation is `mae_EUR_per_kWh * sqrt(pi/2)`, so the expected absolute
+error before price flooring equals `mae_EUR_per_kWh`. `phi` (default 0.8,
+`0 <= phi < 1`) sets the hour-to-hour persistence, so paths drift through
+sustained high- or low-price periods instead of jittering hour by hour. The
+MAE is an input for the error magnitude, not a measured forecast error. Paths
+are independent of each other. Published hours receive no perturbation.
 
-Each scenario then gets independent zero-mean Gaussian noise with standard
-deviation `mae_EUR_per_kWh * sqrt(pi/2)` around that mean. Independently,
-with `jump_probability`, it adds a jump of magnitude `jump_size_EUR_per_kWh`
-with equal probability of either sign. Each MAE parameter specifies an
-expected absolute Gaussian error for its own component before jumps and
-price flooring, not a finite-sample or total forecast MAE. Mean errors are
-independent across hours and do not model sustained biases. Published hours
-receive neither perturbation. Scenario probabilities are equal.
+Scenario probabilities are equal unless scenario reduction is enabled (below).
+
+**Optional scenario reduction.** With `reduction.enabled` set to `true`, the
+simulator generates `generator.n_scenarios` paths (for example 500) and reduces
+them to `reduction.n_representatives` weighted representatives. Representatives
+come from a transport LP (`scipy`, HiGHS) with alternating weighted-mean
+updates, so each representative's probability is the share of generated paths
+it stands for. Reduction is pluggable into both the controller's simulator and
+the forecaster in `run_price_forecast.py`. With reduction disabled, the
+generator's paths are returned with equal probabilities.
 
 The controller passes `price_basis="gross"` and zero surcharge and VAT, so
 the simulator does not convert or re-tariff the gross historical prices.
@@ -242,10 +246,23 @@ published prices: `floor_zero` logs and clips negative prices to zero, while
 cost still uses the original historical endpoint prices, not the clipped
 scenario input.
 
-The controller's `price_scenario_simulator` configuration contains
-`n_scenarios`, `seed`, `mae_EUR_per_kWh`, `forecast_mean_mae_EUR_per_kWh`, `jump_probability`,
-`jump_size_EUR_per_kWh`, and `negative_price_policy`. A deterministic
-issue-specific seed is derived from the configured seed and issue date; the
+The controller's `price_simulation_config` points to a JSON file with two
+blocks. `generator` holds `n_scenarios`, `seed`, `mae_EUR_per_kWh`, `phi`, and
+`negative_price_policy`. `reduction` holds `enabled`, `n_representatives`,
+`target_weights`, `restarts`, and `max_iter`. The default file is
+[`config/price_simulation.json`](../experiments/MILP_MPC/config/price_simulation.json).
+`run_price_forecast.py --simulation-config` reads the same file. It uses only
+`n_scenarios`, `seed`, and `reduction`, because it bootstraps residuals rather
+than applying the AR(1) error.
+
+To inspect a configuration, run
+`python plot_price_scenarios.py --start <date> --end <date> --prices <csv> --config <json>`
+from `experiments/MILP_MPC`. It plots realised prices with the generated paths
+and writes a PNG to `results/`. The window must extend past the published
+boundary to show spread. Hours before it are identical across paths, so use an
+`--end` at least two days after `--start`.
+
+A deterministic issue-specific seed is derived from the configured seed and issue date; the
 paths remain stable within that vintage and change at the next daily issue.
 The output uses the same general shape as the forecasting provider—scenario
 columns named `scenario_NNN` and a table with `scenario` and `probability`

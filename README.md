@@ -112,23 +112,24 @@ MAE of 0.05 EUR/kWh.
 
 ![Realized prices and five simulated price scenarios, with MAE 0.05 EUR/kWh](docs/price_scenarios_MEA05.png)
 
+*Controller experiments with a real forecasted prices is planned in the future.*
+
 See [Price Forecasting](docs/PRICE_FORECASTING.md) for the calculation,
 assumptions, and scenario-generation details.
 
 ### Gartank (fermentation tank) experiments with 2025 Data (26 cooling cycles)
 
-The following table shows the costs incurred for the 26 cooling cycles at Gartank with the 2025 electricity prices. One cycle was discarded as it was not reproducible. The **reference cost** corresponds to the baseline scenario without optimization and the **optimized cost** corresponds to the scenario with the applied controller and *possible cycle duration adjustments*. MEA refers to the mean absolute error used in the price scenario simulations for the periods when the prices are unknown (D+2/D+3 hours). The MEA is chosen based on the expected accuracy of a day-ahead price forecaster from my personal experience and online blogs [3]. Since, RBMPC does not rely on price forecasts, its MAE is marked as NA.
+The following table shows the costs incurred for the 26 cooling cycles at Gartank with the 2025 electricity prices. One cycle was discarded as it was not reproducible. The **reference cost** corresponds to the baseline scenario without optimization and the **optimized cost** corresponds to the scenario with the applied controller and *possible cycle duration adjustments*. MEA refers to the mean absolute error used in the price scenario simulations for the periods when the prices are unknown (D+2/D+3 hours). The MEA of 0.03 is a conservative choice based on the expected accuracy of a day-ahead price forecaster from my personal experience and online blogs [3]. Since, RBMPC does not rely on future price forecasts, its MAE is marked as NA.
 
 | Controller | MAE (EUR/kWh) | Reference Cost (EUR) | Optimized Cost (EUR) | Reduction % | Energy Consumption (kWh, optimized/reference) |
 |------------|------------|---------------|----------------|----------------|----------------|
 | RBMPC [1] | NA | 5536.01 | 4553.91 | 17.7 | 37381 / 37028 |
-| **Stochastic Cooling MILP Controller** | 0.025 | 5523.15* | 4481.93 | 18.8 | 37315 / 37496 |
+| **Stochastic Cooling MILP Controller** | 0.03 | 5523.15* | 4508.50 | 18.4 | 37315* / 37500 |
 
 The Rule-Based MPC (RBMPC) controller as expected performs already well, achieving a significant cost reduction compared even without the knowledge of future unpublished prices. The Stochastic Cooling MILP Controller managed to match and slightly outperform the RBMPC, using the stochastic cost optimization approach to account for the uncertainty in future electricity prices. But, in this experiment, the effectiveness of latter approach is limited because of the cycle durations. On a given day D at 13:00, the controller has access to published prices till the end of D+1, and forecasted/simulated prices D+2 and D+3, which in total add up to 35+48=**83** (published + forecasted) hours. But, the as can be seen in the histogram of cycle durations, many cycles are shorter than this horizon, limiting the potential benefit of the stochastic optimization.
 
-*The small difference in reference costs between the two controllers could be due to differences between this project's implementation and the RBMPC implementation or to differences in how the simulation handles the attainment of target temperatures.
-
-<!-- Total;2025;opt;142.5767108555375;37496.955264692704;4481.925519502154
+**The small difference in reference costs and energy consumption between the two controllers could be due to differences between this project's implementation and the RBMPC implementation or to differences in how the simulation handles the attainment of target temperatures.*
+<!-- Total;2025;opt;142.57172736047738;37500.84051487707;4508.502387944869
 Total;2025;ref;149.67325198291638;37315.9064626336;5523.154984918766 -->
 
 ### Gartank (fermentation tank) experiments with a minimum of 72 hours cooling duration
@@ -140,12 +141,12 @@ In the spirit of identifying actions that can reduce the costs and the potential
 | Controller | MAE (EUR/kWh) | Reference Cost (EUR) | Optimized Cost (EUR) | Reduction % | Energy Consumption (kWh, optimized/reference) |
 |------------|------------|---------------|----------------|----------------|----------------|
 | RBMPC [1] | NA | 5536.01 | 4478.62 | 19.1 | 37381 / 37426 |
-| **Stochastic Cooling MILP Controller** | 0.025 | 5523.15* | 4150.44 | **24.8** | 37315 / 37526 |
+| **Stochastic Cooling MILP Controller** | 0.03 | 5523.15* | 4158.21 | **24.7** | 37315 / 37526 |
 
-<!-- Total;2025;opt;142.8953729390212;37526.92977482533;4150.442813737425
+<!-- Total;2025;opt;142.8867028037383;37526.20205781037;4158.21055425639
 Total;2025;ref;149.67325198291638;37315.9064626336;5523.154984918766 -->
 
-With the 72-hour minimum, the Stochastic Cooling MILP Controller's reduction rises from 18.8% to 24.8%, and its lead over RBMPC grows from 1.1 to 5.7 percentage points, or about EUR 328 in optimized cost. Longer cycles let the optimizer use more of the 83-hour price horizon, which the shorter cycles in the previous experiment left largely unused. The controller also consumes slightly more energy than the reference (37526 vs 37315 kWh), so the savings come mainly from shifting cooling to lower-price hours rather than from reducing consumption. These results come from a single run at an MAE of 0.025 EUR/kWh and should be read as indicative. A sensitivity analysis over the MAE and the number of scenarios would be needed to confirm how robust this gain is.
+With the 72-hour minimum, the Stochastic Cooling MILP Controller's reduction rises from 18.8% to 24.7%, and its lead over RBMPC grows from 1.1 to 5.7 percentage points, or about EUR 328 in optimized cost. Longer cycles let the optimizer use more of the 83-hour price horizon, which the shorter cycles in the previous experiment left largely unused. The controller also consumes slightly more energy than the reference (37526 vs 37315 kWh), so the savings come mainly from shifting cooling to lower-price hours rather than from reducing consumption. These results come from a single run at an MAE of 0.03 EUR/kWh and should be read as indicative. A sensitivity analysis over the MAE and the number of scenarios would be needed to confirm how robust this gain is.
 
 ## Future Work
 
