@@ -8,7 +8,7 @@ import pandas as pd
 
 from .features import PRICE, make_features
 from .metrics import to_gross_EUR_per_kWh
-from .model import PriceModel
+from .model import PriceModel, residual_keys
 from forecasting.scenario_reduction import apply_reduction
 
 
@@ -55,13 +55,19 @@ def price_scenarios(
     ):
         raise ValueError("Scenario count must be positive and price rates nonnegative")
 
-    if model.residuals is None:
-        raise ValueError("Model needs out-of-sample residuals to generate scenarios")
+    if model.residual_paths is None:
+        raise ValueError("Model needs out-of-sample residual paths to generate scenarios")
 
-    # Draw independent residuals around the direct mean prediction for D+2 and D+3.
+    # Each scenario reuses one historical origin's errors across the whole D+2/D+3 horizon.
     features = make_features(data, origin)
     rng = np.random.default_rng(seed)
-    draws = rng.choice(model.residuals, size=(len(features), n_scenarios), replace=True)
+    columns = model.residual_paths.columns.get_indexer(
+        pd.MultiIndex.from_tuples(residual_keys(pd.DatetimeIndex(features.index), origin))
+    )
+    if (columns < 0).any():
+        raise ValueError("Residual paths do not cover the forecast horizon")
+    origins = rng.integers(0, len(model.residual_paths), size=n_scenarios)
+    draws = model.residual_paths.to_numpy()[np.ix_(origins, columns)].T
     price_trajectories = pd.DataFrame(
         model.predict(features)[:, None] + draws,
         index=features.index,

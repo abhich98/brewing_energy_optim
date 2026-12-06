@@ -9,8 +9,13 @@ import joblib
 import pandas as pd
 
 from forecasting.data import load_data
-from forecasting.features import get_local_origin
-from forecasting.metrics import mean_absolute_error_EUR_per_MWh, to_gross_EUR_per_kWh
+from forecasting.features import get_local_origin, make_features
+from forecasting.metrics import (
+    mean_absolute_error_EUR_per_MWh,
+    to_gross_EUR_per_kWh,
+    weighted_mean,
+    weighted_quantile,
+)
 from forecasting.provenance import create_run
 from forecasting.provider import price_scenarios
 
@@ -193,6 +198,14 @@ def main() -> None:
         current_script=Path(__file__),
         kind="forecast",
         skip_gates=args.skip_gates,
+        extra={
+            "training_run": str(args.training_run),
+            "training_manifest": json.loads((args.training_run / "manifest.json").read_text()),
+            "start": args.start,
+            "end": args.end,
+            "evaluate": args.evaluate,
+            "plot": args.plot,
+        },
     )
     LOG.info("Forecast run: %s", run)
 
@@ -201,7 +214,7 @@ def main() -> None:
     models = {month: joblib.load(path) for month, path in snapshots.items()}
     forecasts = []
     evaluation = []
-    probabilities = None
+    probability_tables = []
     for day in days:
         month = day.strftime("%Y-%m")
         snapshot = models[month]
@@ -228,6 +241,7 @@ def main() -> None:
         gross_prices_EUR_per_kWh.insert(0, "is_known", ~uncertain)
         gross_prices_EUR_per_kWh.insert(0, "origin", origin.isoformat())
         forecasts.append(gross_prices_EUR_per_kWh)
+        probability_tables.append(probabilities.assign(origin=origin.isoformat()))
 
         # Compare uncertain forecast hours with realized prices when requested.
         if args.evaluate:
@@ -247,34 +261,44 @@ def main() -> None:
                 ]
                 * 1000
             )
+            features = make_features(data, origin)
+            point_gross_EUR_per_MWh = to_gross_EUR_per_kWh(
+                pd.Series(snapshot["model"].predict(features), index=features.index),
+                config["surcharge_EUR_per_kWh"],
+                config["vat_rate"],
+            ).mul(1000).reindex(actual_gross_EUR_per_MWh.index)
+            if point_gross_EUR_per_MWh.isna().any():
+                raise ValueError(f"Missing point forecasts to evaluate {origin}")
+            values = price_trajectories_gross_EUR_per_MWh.to_numpy(dtype=float)
+            weights = probabilities["probability"].to_numpy(dtype=float)
             evaluation.append(
                 pd.DataFrame(
                     {
                         "origin": origin.isoformat(),
                         "actual_gross_EUR_per_MWh": actual_gross_EUR_per_MWh,
-                        "mean_gross_EUR_per_MWh": (
-                            price_trajectories_gross_EUR_per_MWh.mean(axis=1)
-                        ),
-                        "lower_80_EUR_per_MWh": (
-                            price_trajectories_gross_EUR_per_MWh.quantile(0.1, axis=1)
-                        ),
-                        "upper_80_EUR_per_MWh": (
-                            price_trajectories_gross_EUR_per_MWh.quantile(0.9, axis=1)
-                        ),
-                    }
+                        "point_gross_EUR_per_MWh": point_gross_EUR_per_MWh,
+                        "mean_gross_EUR_per_MWh": weighted_mean(values, weights),
+                        "lower_80_EUR_per_MWh": weighted_quantile(values, weights, 0.1),
+                        "upper_80_EUR_per_MWh": weighted_quantile(values, weights, 0.9),
+                    },
+                    index=actual_gross_EUR_per_MWh.index,
                 )
             )
 
     # Export forecasts and optional evaluation summaries.
     pd.concat(forecasts).rename_axis("timestamp_utc").to_csv(run / "scenarios.csv")
-    if probabilities is None:
+    if not probability_tables:
         raise ValueError("No forecasts were generated")
-    probabilities.to_csv(run / "probabilities.csv", index=False)
+    pd.concat(probability_tables).to_csv(run / "probabilities.csv", index=False)
     if evaluation:
         results = pd.concat(evaluation).rename_axis("timestamp_utc")
         results.to_csv(run / "evaluation.csv")
         metrics = {
-            "mae_EUR_per_MWh": mean_absolute_error_EUR_per_MWh(
+            "point_mae_EUR_per_MWh": mean_absolute_error_EUR_per_MWh(
+                results["actual_gross_EUR_per_MWh"],
+                results["point_gross_EUR_per_MWh"],
+            ),
+            "scenario_mean_mae_EUR_per_MWh": mean_absolute_error_EUR_per_MWh(
                 results["actual_gross_EUR_per_MWh"],
                 results["mean_gross_EUR_per_MWh"],
             ),

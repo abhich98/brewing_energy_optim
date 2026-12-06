@@ -128,6 +128,9 @@ def main() -> None:
         json.dumps(holdout_metrics, indent=2) + "\n"
     )
     calibration = pd.concat([best_residuals, holdout_predictions])
+    set_calibration(model, calibration)
+    model.residual_paths.to_csv(run / "residual_paths.csv")
+    calibration.to_csv(run / "calibration_residuals.csv")
 
     # Save monthly models using data available before each 2025 month begins.
     snapshots = run / "snapshots"

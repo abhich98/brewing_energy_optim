@@ -20,6 +20,7 @@ class PriceModel:
         self.regressor = regressor
         self.feature_columns = feature_columns
         self.residuals: np.ndarray | None = None
+        self.residual_paths: pd.DataFrame | None = None
 
     def predict(self, features: pd.DataFrame) -> np.ndarray:
         """Return net EUR/MWh predictions for long-table feature rows."""
@@ -163,8 +164,37 @@ def candidate_parameters(config: dict) -> list[dict]:
     return random.Random(config["seed"]).sample(combinations, count)
 
 
+def residual_keys(timestamps: pd.DatetimeIndex, origin: pd.Timestamp) -> list[tuple[int, int]]:
+    """Return (lead day, Berlin clock hour) keys aligning targets with error paths."""
+    origin_date = origin.tz_convert(LOCAL_TZ).date()
+    return [
+        ((target.date() - origin_date).days, target.hour)
+        for target in timestamps.tz_convert(LOCAL_TZ)
+    ]
+
+
 def set_calibration(model: PriceModel, residual_data: pd.DataFrame) -> None:
-    """Store out-of-sample net-price errors (actual minus prediction) for bands."""
-    actual = residual_data["actual_net_EUR_per_MWh"].to_numpy(dtype=float)
-    predicted = residual_data["prediction_net_EUR_per_MWh"].to_numpy(dtype=float)
-    model.residuals = actual - predicted
+    """Store out-of-sample net-price errors as flat bands and per-origin day paths."""
+    errors = (
+        residual_data["actual_net_EUR_per_MWh"]
+        - residual_data["prediction_net_EUR_per_MWh"]
+    ).to_numpy(dtype=float)
+    model.residuals = errors
+
+    # Average duplicate clock hours on DST days; fill gaps with the mean error.
+    local_hours = pd.DatetimeIndex(residual_data.index).tz_convert(LOCAL_TZ).hour.to_numpy()
+    paths = (
+        pd.Series(errors)
+        .groupby(
+            [
+                residual_data["origin"].to_numpy(),
+                residual_data["lead_day"].to_numpy(),
+                local_hours,
+            ]
+        )
+        .mean()
+        .unstack(level=[1, 2])
+    )
+    full_columns = pd.MultiIndex.from_product([[2, 3], range(24)])
+    paths = paths.reindex(columns=full_columns)
+    model.residual_paths = paths.fillna(paths.mean()).fillna(float(errors.mean()))

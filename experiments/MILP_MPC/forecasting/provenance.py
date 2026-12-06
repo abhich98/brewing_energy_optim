@@ -25,6 +25,7 @@ def create_run(
     current_script: Path,
     kind: str,
     skip_gates: bool = False,
+    extra: dict | None = None,
 ) -> Path:
     """Check committed inputs, then create a run directory and minimal manifest.
 
@@ -138,6 +139,7 @@ def create_run(
             "tracking_file_commit": dvc_commit,
             "outputs": dvc_outputs,
         },
+        "run": extra or {},
     }
     (run / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 

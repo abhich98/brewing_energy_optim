@@ -3,6 +3,7 @@
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import overload
 
+import numpy as np
 import pandas as pd
 
 
@@ -81,3 +82,34 @@ def mean_absolute_error_EUR_per_MWh(
     if actual_EUR_per_MWh.empty:
         raise ValueError("Cannot calculate MAE for empty price series")
     return float((actual_EUR_per_MWh - predicted_EUR_per_MWh).abs().mean())
+
+
+def weighted_mean(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Return the weighted mean of each row of a (hours, scenarios) array."""
+    return values @ _normalized(weights)
+
+
+def weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> np.ndarray:
+    """Return the weighted q-quantile of each row of a (hours, scenarios) array.
+
+    Uses the lower quantile: the smallest value whose cumulative weight reaches q.
+    """
+    if not 0 < q < 1:
+        raise ValueError("Quantile must be strictly between zero and one")
+    normalized = _normalized(weights)
+    order = np.argsort(values, axis=1)
+    sorted_values = np.take_along_axis(values, order, axis=1)
+    cumulative = np.cumsum(normalized[order], axis=1)
+    index = np.argmax(cumulative >= q - 1e-12, axis=1)
+    return sorted_values[np.arange(len(values)), index]
+
+
+def _normalized(weights: np.ndarray) -> np.ndarray:
+    """Return nonnegative weights scaled to sum to one."""
+    weights = np.asarray(weights, dtype=float)
+    if weights.ndim != 1 or not np.isfinite(weights).all() or (weights < 0).any():
+        raise ValueError("Weights must be a one-dimensional nonnegative finite array")
+    total = weights.sum()
+    if total <= 0:
+        raise ValueError("Weights must have a positive sum")
+    return weights / total
