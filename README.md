@@ -7,7 +7,7 @@ In plain terms: the controller repeatedly decides when the tank's cooling system
 ## Overview
 **Beer**, the favorite beverage of many, is produced through a complex, multi-step process that involves mash preparation, fermentation, conditioning, and other stages before it reaches the consumer. Through these various stages, the raw materials go through varying temperature conditions that must be carefully controlled to ensure proper fermentation and product quality.
 
-Fermentation-tank temperature control is a critical part of beer fermentation, maturation (lagering), and storage to promote yeast growth, sedimentation, refine and maintain beer flavour. **An intermediate stage includes energy-intensive cooling, which offers opportunities for energy optimisation.**
+Fermentation-tank temperature control is a critical part of beer fermentation, maturation (lagering), and storage to promote yeast growth, sedimentation, and to refine and maintain beer flavour. **An intermediate stage includes energy-intensive cooling, which offers opportunities for energy optimisation.**
 
 ![Veltins tank temperature profile](docs/Adrian_translated_fig_7_3.jpg)
 
@@ -24,7 +24,7 @@ Germany offers dynamic electricity pricing and allows for demand-side flexibilit
 
 ![Gartank cycle 1 2022 plot with and without optimisation](docs/Gartank_cycle1_2022_plot_output.svg)
 
-This simulated plot from von Hayn (2025) [1] shows the temperature trajectory a cooling cycle of the fermentation tank follows, both with and without optimisation. The optimized trajectory (bottom plot) avoiding peak price period is an output of rule-based model-predictive control (RBMPC) strategy applied to the cooling process. **A limitation of the implemented approach is that its price horizon is constrained by the available Day-Ahead (D+1) electricity prices, and cannot leverage multi-day forecasts.**
+This simulated plot from von Hayn (2025) [1] shows the temperature trajectory a cooling cycle of the fermentation tank follows, both with and without optimisation. The optimized trajectory (bottom plot) avoiding the peak price period is an output of a rule-based model-predictive control (RBMPC) strategy applied to the cooling process. **A limitation of the implemented approach is that its price horizon is constrained by the available Day-Ahead (D+1) electricity prices, and cannot leverage multi-day forecasts.**
 
 ## A Forecast-Based Stochastic MILP-MPC Framework
 
@@ -81,18 +81,16 @@ flowchart TD
 - **Current tank temperature.** The measured temperature from the FMU. It is the start state for the next solve and is compared with the prediction to decide whether to re-solve.
 
 ## Experiments and Results
-The project uses the **Rule-Based MPC (RBMPC)** from von Hayn (2025) [1] as its baseline controller for comparison with the stochastic cooling MILP controller. The data, code, and FMU files were downloaded from the TU Darmstadt data repository: [link](https://tudatalib.ulb.tu-darmstadt.de/items/1c2145d5-70e1-4125-8b83-6fece3867bad). The dissertation provides and analyzes data from 2022-2024.
+The project uses the **Rule-Based MPC (RBMPC)** from von Hayn (2025) [1] for comparison with the stochastic cooling MILP controller. The data, code, and FMU files were downloaded from the TU Darmstadt data repository: [link](https://tudatalib.ulb.tu-darmstadt.de/items/1c2145d5-70e1-4125-8b83-6fece3867bad). The dissertation provides and analyzes data from 2022-2024.
 
-**The current project evaluates the performance of the stochastic cooling MILP controller using data from the year 2025.** To this end, I ran the RBMPC baseline and the stochastic cooling MILP controller on the 2025 data.
+**The current project evaluates the performance of the stochastic cooling MILP controller using data from the year 2025.** To this end, I ran the RBMPC and the stochastic cooling MILP controller on the 2025 data.
 
-> **NOTE**: The performance comparison of RBMPC and this project's stochastic cooling MILP controller may not be completely fair, as the baseline controller incorporates multiple constraints and heuristics that are not present in the stochastic cooling MILP controller. The project does not claim improvement over the baseline.
+> **NOTE**: The performance comparison of RBMPC and this project's stochastic cooling MILP controller may not be completely fair, as the rule-based controller incorporates multiple constraints and heuristics that are not present in the stochastic cooling MILP controller. The project does not claim improvement over RBMPC.
 
-### Cooling cycles at Veltnis (2022)
-![Cooling cycle durations (time from start to deadline) at Veltnis in 2022](docs/ref_vs_opt_durations.png)
+### Cooling cycles at Veltins (2022)
+![Cooling cycle durations (time from start to deadline) at Veltins in 2022](docs/ref_vs_opt_durations.png)
 
-In this figure, the histogram on the left shows the actual elapsed time (in hours) between the tank temperature reaching 14.5°C and reaching 2°C during the main cooling phase of fermentation tank GT01 at Veltnis in 2022. The durations range from from 34 to 57 hours. For example, cycle 8 took 55.25 hours, while cycle 24 took only 34 hours. The cycle-to-cycle variations could be either from operational interruptions, differences in initial conditions, or other production factors. 
-
-**The histogram on the right** shows the imagined/**possible cycle durations**, with deadline extended based on production flexibility considering tank emptying, cleaning, and other operational constraints that follow the main cooling phase [1].
+In this figure, the histogram on the left shows the actual elapsed time (in hours) between the tank temperature reaching 14.5°C and reaching 2°C during the main cooling phase of fermentation tank GT01 at Veltins in 2022. The durations range from 34 to 57 hours. For example, cycle 8 took 55.25 hours, while cycle 24 took only 34 hours. The cycle-to-cycle variations could be either from operational interruptions, differences in initial conditions, or other production factors. **The histogram on the right** shows the imagined/**possible cycle durations**, with deadline extended based on production flexibility considering tank emptying, cleaning, and other operational constraints that follow the main cooling phase [1].
 
 The same start and deadlines are mapped to the 2025 data (electricity prices) to evaluate the stochastic cooling MILP controller in this project.
 
@@ -106,29 +104,31 @@ For controller experiments with simulated price scenarios, the scenario simulato
 as its baseline (so these are oracle-backed simulations, not deployable
 forecasts). It keeps published prices unchanged and adds correlated Gaussian
 AR(1) errors to the unknown D+2/D+3 hours. The MAE controls the error magnitude,
-while the AR(1) coefficient controls how errors persist between hours. In this
-example, 500 paths are reduced to five weighted scenarios; the plot uses an
+while the AR(1) coefficient controls how errors persist between hours. In the
+example plot below, 500 paths are reduced to five weighted scenarios; the plot was simulated using an
 MAE of 0.05 EUR/kWh.
 
-![Realized prices and five simulated price scenarios, with MAE 0.05 EUR/kWh](docs/price_scenarios_MEA05.png)
+![Realized prices and five simulated price scenarios, with MAE 0.05 EUR/kWh](docs/price_scenarios_MAE05.png)
 
-*Controller experiments with a real forecasted prices is planned in the future.*
+For controller experiments with forecasted prices, the scenarios come from a **trained XGBoost** day-ahead price forecaster. The forecaster was trained on net German day-ahead prices, weather data, prices from adjacent markets, and calendar features from February 2023. The plot below is generated using a forecaster model, which was trained through 30 September 2024 and validated on a holdout of 89 daily 13:00 origins from October to December 2024 (4274 hours). On this holdout, the mean absolute error for gross prices is **27.3 EUR/MWh** (0.027 EUR/kWh) overall, 26.2 EUR/MWh for D+2 and 28.4 EUR/MWh for D+3. A naive baseline that repeats the D+1 price gives 51.9 EUR/MWh.
+
+![Forecasted prices and five simulated price scenarios](docs/price_scenarios_forecaster.png)
 
 See [Price Forecasting](docs/PRICE_FORECASTING.md) for the calculation,
 assumptions, and scenario-generation details.
 
 ### Gartank (fermentation tank) experiments with 2025 Data (26 cooling cycles)
 
-The following table shows the costs incurred for the 26 cooling cycles at Gartank with the 2025 electricity prices. One cycle was discarded as it was not reproducible. The **reference cost** corresponds to the baseline scenario without optimization and the **optimized cost** corresponds to the scenario with the applied controller and *possible cycle duration adjustments*. MEA refers to the mean absolute error used in the price scenario simulations for the periods when the prices are unknown (D+2/D+3 hours). The MEA of 0.03 is a conservative choice based on the expected accuracy of a day-ahead price forecaster from my personal experience and online blogs [3]. Since, RBMPC does not rely on future price forecasts, its MAE is marked as NA.
+The following table shows the costs incurred for the 26 cooling cycles at Gartank with the 2025 electricity prices. One cycle was discarded as it was not reproducible. The **reference cost** corresponds to the baseline scenario without optimization and the **optimized cost** corresponds to the scenario with the applied controller and *possible cycle duration adjustments*. **MAE refers to the mean absolute error used in the price scenario simulations** for the periods when the prices are unknown (D+2/D+3 hours). The MAE of 0.03 is a conservative choice based on the expected accuracy of a day-ahead price forecaster from my personal experience and online blogs [3]. Since RBMPC does not rely on future price forecasts, its MAE is marked as NA.
 
 | Controller | MAE (EUR/kWh) | Reference Cost (EUR) | Optimized Cost (EUR) | Reduction % | Energy Consumption (kWh, optimized/reference) |
 |------------|------------|---------------|----------------|----------------|----------------|
 | RBMPC [1] | NA | 5536.01 | 4553.91 | 17.7 | 37381 / 37028 |
 | **Stochastic Cooling MILP Controller** | 0.03 | 5523.15* | 4508.50 | 18.4 | 37315* / 37500 |
 
-The Rule-Based MPC (RBMPC) controller as expected performs already well, achieving a significant cost reduction compared even without the knowledge of future unpublished prices. The Stochastic Cooling MILP Controller managed to match and slightly outperform the RBMPC, using the stochastic cost optimization approach to account for the uncertainty in future electricity prices. But, in this experiment, the effectiveness of latter approach is limited because of the cycle durations. On a given day D at 13:00, the controller has access to published prices till the end of D+1, and forecasted/simulated prices D+2 and D+3, which in total add up to 35+48=**83** (published + forecasted) hours. But, the as can be seen in the histogram of cycle durations, many cycles are shorter than this horizon, limiting the potential benefit of the stochastic optimization.
+The Rule-Based MPC (RBMPC) controller, as expected, already performs well, achieving a significant cost reduction even without knowledge of future unpublished prices. The Stochastic Cooling MILP Controller managed to match and slightly outperform the RBMPC, using the stochastic cost optimization approach to account for the uncertainty in future electricity prices. But, in this experiment, the effectiveness of the latter approach is limited because of the cycle durations. <mark>On a given day D at 13:00, the controller has access to published prices until the end of D+1, and forecasted/simulated prices D+2 and D+3, which in total add up to 35+48=**83** (published + forecasted) hours. But, as can be seen in the histogram of cycle durations, many cycles are shorter than this horizon, limiting the potential benefit of the stochastic optimization.</mark>
 
-**The small difference in reference costs and energy consumption between the two controllers could be due to differences between this project's implementation and the RBMPC implementation or to differences in how the simulation handles the attainment of target temperatures.*
+**The small difference in reference costs and energy consumption between the two controllers could be due to differences in implementation or to differences in how the attainment of target temperatures is handled.*
 <!-- Total;2025;opt;142.57172736047738;37500.84051487707;4508.502387944869
 Total;2025;ref;149.67325198291638;37315.9064626336;5523.154984918766 -->
 
